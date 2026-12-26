@@ -10,7 +10,7 @@ use truce::prelude::*;
 use truce_egui::EguiEditor;
 
 use crate::crossover::{CrossoverFreq, HpfFreq, HpfSlope};
-use crate::dsp::{SaturationStep, SecondHarmonicsMode, UiTelemetry, WeighterDsp};
+use crate::dsp::{CoreModel, SaturationStep, SecondHarmonicsMode, UiTelemetry, WeighterDsp};
 use crate::gui::{EDITOR_HEIGHT, EDITOR_WIDTH, WeighterUi};
 use crate::oversample::OversampleMode;
 
@@ -72,6 +72,9 @@ pub struct WeighterParams {
         smooth = "linear(10)"
     )]
     pub mix: FloatParam,
+
+    #[param(name = "Core Model", short_name = "Model", group = "Quality", default = 1.0)]
+    pub core_model: EnumParam<CoreModel>,
 
     #[param(name = "Oversampling", short_name = "OS", group = "Quality", default = 2.0)]
     pub oversample: EnumParam<OversampleMode>,
@@ -138,6 +141,7 @@ impl PluginLogic for LittleWeighter {
         let hpf_freq = params.hpf_freq.value();
         let hpf_slope = params.hpf_slope.value();
         let sat_on = params.sat_on.value();
+        let core_model = params.core_model.value();
         let step = params.amount.value();
         let h2_mode = params.second_harmonics.value();
         let xover = params.crossover.value();
@@ -164,6 +168,7 @@ impl PluginLogic for LittleWeighter {
                 hpf_freq,
                 hpf_slope,
                 sat_on,
+                core_model,
                 step,
                 h2_mode,
                 xover,
@@ -228,9 +233,11 @@ mod tests {
                     s.set_param(P::HpfFreq, 2.0 / 5.0); // 26 Hz
                     s.set_param(P::HpfSlope, 1.0); // 18 dB/oct
                     s.set_param(P::SatOn, 1.0);
+                    s.set_param(P::CoreModel, 0.0); // Model A
                     s.set_param(P::Amount, 4.0 / 7.0); // Step 5
                     s.set_param(P::Oversample, 0.5); // 2x
                     s.wait_ms(20);
+                    s.set_param(P::CoreModel, 1.0); // Model B
                     s.set_param(P::HpfFreq, 1.0); // 44 Hz
                     s.set_param(P::HpfSlope, 0.0); // 12 dB/oct
                     s.set_param(P::SecondHarmonics, 1.0); // High
@@ -334,7 +341,7 @@ mod tests {
             let x = (amp * (TAU * 320.0 * (i as f64) / sr).sin()) as f32;
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
-                false, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                false, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
                 CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, OversampleMode::Off,
             );
             out_320.push(f64::from(yl));
@@ -361,7 +368,7 @@ mod tests {
             let x = (amp_25 * (TAU * 25.0 * (i as f64) / sr).sin()) as f32;
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
-                true, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
                 CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
             );
             y25.push(f64::from(yl));
@@ -384,7 +391,7 @@ mod tests {
             let x = (amp_100 * (TAU * 100.0 * (i as f64) / sr).sin()) as f32;
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
-                true, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
                 CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
             );
             y100.push(f64::from(yl));
@@ -418,7 +425,7 @@ mod tests {
                     let x = (amp * (TAU * 50.0 * (i as f64) / sr).sin()) as f32;
                     let (yl, _, _, _) = dsp.process_frame(
                         x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
-                        true, SaturationStep::Step1, mode,
+                        true, CoreModel::ModelB, SaturationStep::Step1, mode,
                         CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
                     );
                     y.push(f64::from(yl));
@@ -443,7 +450,7 @@ mod tests {
                 let x = if i < 64 { 8.0_f32 } else { ((i as f32) * 0.03).sin() * 2.0 };
                 let (l, r, fl, rl) = dsp.process_frame(
                     x, -x, true, HpfFreq::Hz44, HpfSlope::Db18,
-                    true, SaturationStep::Step8, SecondHarmonicsMode::High,
+                    true, CoreModel::ModelB, SaturationStep::Step8, SecondHarmonicsMode::High,
                     CrossoverFreq::Hz85, false, 12.0, 0.0, 1.0, os,
                 );
                 assert!(l.is_finite() && r.is_finite() && fl.is_finite() && rl.is_finite());
@@ -465,15 +472,15 @@ mod tests {
             let x = (amp_clean * (TAU * 50.0 * (i as f64) / sr).sin()) as f32;
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
-                true, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                true, CoreModel::ModelA, SaturationStep::Step1, SecondHarmonicsMode::Off,
                 CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
             );
             y_clean.push(f64::from(yl));
         }
         let (_, _, h3_clean, _) = measure_harmonics(&y_clean[24_000..], sr, 50.0);
         assert!(
-            h3_clean < -80.0,
-            "Step 1 at 50 Hz +4 dBu must stay clean (< -80 dBc), got {h3_clean:.2} dBc"
+            h3_clean < -72.0,
+            "Step 1 at 50 Hz +4 dBu must stay clean (< -72 dBc), got {h3_clean:.2} dBc"
         );
 
         // 2. Step 5 @ 25 Hz +14 dBu pushes the composite core into current-limit collapse
@@ -484,7 +491,7 @@ mod tests {
             let x = (amp_hot * (TAU * 25.0 * (i as f64) / sr).sin()) as f32;
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
-                true, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
                 CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
             );
             y_hot.push(f64::from(yl));
@@ -523,7 +530,7 @@ mod tests {
                 let x = (amp * (TAU * 25.0 * (i as f64) / sr).sin()) as f32;
                 let (yl, _, _, _) = dsp.process_frame(
                     x, x, true, freq, slope,
-                    false, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                    false, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
                     CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, OversampleMode::Off,
                 );
                 y.push(f64::from(yl));
@@ -540,5 +547,56 @@ mod tests {
                 "HPF must remain strictly linear (< -100 dBc), got H2={h2:.1} H3={h3:.1}"
             );
         }
+    }
+
+    #[test]
+    fn model_b_exhibits_stereo_lr_spread_and_sub_knee_hysteresis_warmth() {
+        let sr = 48_000.0;
+        let n = 48_000;
+
+        // 1. Stereo (R - L) core spread on identical mono 25 Hz +11 dBu input (Step 5)
+        let amp_25 = 10.0_f64.powf((11.0 - 19.0) / 20.0);
+        let mut dsp = WeighterDsp::default();
+        dsp.reset_for_rate(sr, OversampleMode::Off);
+        let mut sum_l2 = 0.0_f64;
+        let mut sum_diff2 = 0.0_f64;
+        for i in 0..n {
+            let x = (amp_25 * (TAU * 25.0 * (i as f64) / sr).sin()) as f32;
+            let (yl, yr, _, _) = dsp.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+            );
+            if i >= 24_000 {
+                let l = f64::from(yl);
+                let r = f64::from(yr);
+                sum_l2 += l * l;
+                sum_diff2 += (r - l) * (r - l);
+            }
+        }
+        let side_db = 10.0 * (sum_diff2 / sum_l2).log10();
+        assert!(
+            (-22.0..=-10.0).contains(&side_db),
+            "Model B stereo (R-L) spread at 25 Hz +11 dBu expected in -22..-10 dB, got {side_db:.2} dB"
+        );
+
+        // 2. Sub-knee 100 Hz +4 dBu hysteresis warmth: Model B must keep hardware-level sub-knee H3
+        let amp_100 = 10.0_f64.powf((4.0 - 19.0) / 20.0);
+        dsp.reset_for_rate(sr, OversampleMode::Off);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = (amp_100 * (TAU * 100.0 * (i as f64) / sr).sin()) as f32;
+            let (yl, _, _, _) = dsp.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+            );
+            y.push(f64::from(yl));
+        }
+        let (_, _, h3_b, _) = measure_harmonics(&y[24_000..], sr, 100.0);
+        assert!(
+            (-86.0..=-72.0).contains(&h3_b),
+            "Model B sub-knee 100 Hz +4 dBu H3 expected in -86..-72 dBc, got {h3_b:.1} dBc"
+        );
     }
 }

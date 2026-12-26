@@ -23,47 +23,168 @@ use crate::oversample::{ChannelOversampler, OversampleMode, PolyphaseTables};
 /// Reference calibration level: `0 dBFS = +19.0 dBu`.
 pub const HARDWARE_REF_DBU: f64 = 19.0;
 
-// --- Single-Core Composite Steel/Nickel Circuit Constants ---
+// --- Shared Single-Core Composite Steel/Nickel Circuit Constants ---
 
-// Stage 1: Stepped gain op-amp with shunt-leg AC cap C_g + pre-rail clamp
-const F_G_SLOPE_HZ: f64 = 1.764_379;
 const INV_G0: f64 = 0.311_581;
-const V_RAIL_PRE: f64 = 0.466_635;
 const V_RAIL_PRE_ASYM: f64 = 0.004_461;
-const V_RAIL_PRE_POS: f64 = V_RAIL_PRE * (1.0 + V_RAIL_PRE_ASYM);
-const V_RAIL_PRE_NEG: f64 = V_RAIL_PRE * (1.0 - V_RAIL_PRE_ASYM);
-
-// Stage 2: Single Composite Steel/Nickel Core (1 flux state Phi across all 8 steps)
-const F0_HZ: f64 = 1.423_901;
-const PHI_1: f64 = 0.963_056e-3;
-const W_1: f64 = 27.607_352; // 10^1.441025 rad/s
-const KNEE_1: f64 = 0.006_623e-3;
-const C3_1: f64 = 0.001_968;
 const HYST_1: f64 = 0.000_219;
-const G_EDDY: f64 = 0.004_897;
-
-const PHI_2: f64 = 2.094_086e-3;
-const W_2: f64 = 399.465_322; // 10^2.601479 rad/s
 const KNEE_2: f64 = 0.013_214e-3;
-const I_MAX: f64 = 0.121_163;
 const I_MAX_ASYM: f64 = -0.065_000;
-const I_MAX_POS: f64 = I_MAX * (1.0 + I_MAX_ASYM);
-const I_MAX_NEG: f64 = I_MAX * (1.0 - I_MAX_ASYM);
 const R_LOAD: f64 = 7.722_861;
 const R_S2: f64 = 0.085_116;
-
-// Stage 3: Transformer leakage/winding 2nd-order SVF resonance
 const F_RES_HZ: f64 = 2_840.190;
 const Q_RES: f64 = 1.513_648;
-
-// Stage 4: Post-transformer output op-amp rail clamp (±0.375 V, dead-flat peaks)
-const V_RAIL_POST: f64 = 0.374_910;
 const V_RAIL_POST_ASYM: f64 = 0.000_555;
-const V_RAIL_POST_POS: f64 = V_RAIL_POST * (1.0 + V_RAIL_POST_ASYM);
-const V_RAIL_POST_NEG: f64 = V_RAIL_POST * (1.0 - V_RAIL_POST_ASYM);
 
-/// Passband level calibration trim (`+0.13 dB` saturation-stage weight).
-const OUT_TRIM: f64 = 1.015_136;
+/// Selectable transformer core model for instant A/B comparison.
+#[derive(ParamEnum, Debug, Default)]
+pub enum CoreModel {
+    #[name = "Model A (Smooth SVF)"]
+    ModelA,
+    #[default]
+    #[name = "Model B (Wideband)"]
+    ModelB,
+}
+
+impl CoreModel {
+    pub const ALL: [Self; 2] = [Self::ModelA, Self::ModelB];
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ModelA => "A",
+            Self::ModelB => "B",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn core_for_channel(self, ch: usize) -> &'static CoreParams {
+        match (self, ch) {
+            (Self::ModelA, 0) => &CORE_A_LEFT,
+            (Self::ModelA, _) => &CORE_A_RIGHT,
+            (Self::ModelB, 0) => &CORE_B_LEFT,
+            (Self::ModelB, _) => &CORE_B_RIGHT,
+        }
+    }
+}
+
+/// Per-channel physical transformer core & driver parameters.
+#[derive(Copy, Clone, Debug)]
+pub struct CoreParams {
+    pub f_g_slope_hz: f64,
+    pub v_rail_pre: f64,
+    pub f0_hz: f64,
+    pub phi1: f64,
+    pub w1: f64,
+    pub knee1: f64,
+    pub c3: f64,
+    pub c5: f64,
+    pub g_eddy: f64,
+    /// Rate-independent Dahl/Rayleigh magnetic hysteresis gain (`0.0` disables lag).
+    pub g_bw: f64,
+    /// Characteristic flux scale of the minor hysteresis loop (`Vs`).
+    pub phi_c: f64,
+    pub phi2: f64,
+    pub w2: f64,
+    pub i_max: f64,
+    pub v_rail_post: f64,
+    pub out_trim: f64,
+    /// Enables the 2.84 kHz SVF lowpass (false = wideband zero-lag transformer path).
+    pub use_svf_lp: bool,
+    /// Hyperbolic post-rail knee width (`0.0` uses p=64 soft clamp).
+    pub post_rail_eps: f64,
+}
+
+/// Model A (Left): Previous stereo + hysteresis model (2.84 kHz SVF + p=64 rail).
+const CORE_A_LEFT: CoreParams = CoreParams {
+    f_g_slope_hz: 1.424_704,
+    v_rail_pre: 0.469_938,
+    f0_hz: 1.588_917,
+    phi1: 0.976_140e-3,
+    w1: 36.828_382,
+    knee1: 0.054_999e-3,
+    c3: 0.000_651,
+    c5: 0.0,
+    g_eddy: 0.004_898,
+    g_bw: 0.654_884,
+    phi_c: 0.121_757e-3,
+    phi2: 1.723_991e-3,
+    w2: 382.595_689,
+    i_max: 0.261_688,
+    v_rail_post: 0.374_910,
+    out_trim: 1.014_967,
+    use_svf_lp: true,
+    post_rail_eps: 0.0,
+};
+
+/// Model A (Right): Previous stereo + hysteresis tolerance pair (2.84 kHz SVF + p=64 rail).
+const CORE_A_RIGHT: CoreParams = CoreParams {
+    f_g_slope_hz: 1.395_061,
+    v_rail_pre: 0.467_233,
+    f0_hz: 1.644_140,
+    phi1: 0.953_898e-3,
+    w1: 41.138_067,
+    knee1: 0.009_670e-3,
+    c3: 0.000_498,
+    c5: 0.0,
+    g_eddy: 0.005_607,
+    g_bw: 0.620_804,
+    phi_c: 0.117_522e-3,
+    phi2: 1.650_000e-3,
+    w2: 398.082_458,
+    i_max: 0.240_778,
+    v_rail_post: 0.374_348,
+    out_trim: 1.015_936,
+    use_svf_lp: true,
+    post_rail_eps: 0.0,
+};
+
+/// Model B (Left): Wideband zero-lag stereo transformer with Rayleigh hysteresis, 5th-order
+/// Nickel permeability curvature, sharp hyperbolic op-amp rail, and balanced open low-band trim.
+const CORE_B_LEFT: CoreParams = CoreParams {
+    f_g_slope_hz: 1.424_704,
+    v_rail_pre: 0.469_938,
+    f0_hz: 1.588_917,
+    phi1: 0.976_140e-3,
+    w1: 36.828_382,
+    knee1: 0.035_566e-3,
+    c3: 0.0,
+    c5: 0.000_668,
+    g_eddy: 0.004_898,
+    g_bw: 1.270_284,
+    phi_c: 0.427_689e-3,
+    phi2: 1.723_991e-3,
+    w2: 382.595_689,
+    i_max: 0.261_688,
+    v_rail_post: 0.374_910,
+    out_trim: 1.013_300,
+    use_svf_lp: false,
+    post_rail_eps: 0.001_0,
+};
+
+/// Model B (Right): Wideband analog stereo tolerance pair.
+const CORE_B_RIGHT: CoreParams = CoreParams {
+    f_g_slope_hz: 1.395_061,
+    v_rail_pre: 0.467_233,
+    f0_hz: 1.644_140,
+    phi1: 0.953_898e-3,
+    w1: 41.138_067,
+    knee1: 0.014_866e-3,
+    c3: 0.0,
+    c5: 0.000_878,
+    g_eddy: 0.005_607,
+    g_bw: 0.729_868,
+    phi_c: 0.177_864e-3,
+    phi2: 1.650_000e-3,
+    w2: 398.082_458,
+    i_max: 0.240_778,
+    v_rail_post: 0.374_348,
+    out_trim: 1.011_000,
+    use_svf_lp: false,
+    post_rail_eps: 0.001_0,
+};
 
 /// 8-position stepped pre-drive gains (dB relative to Step 5 = 0 dB).
 pub const STEP_DRIVE_DB: [f64; 8] = [
@@ -251,8 +372,9 @@ impl UiTelemetry {
 /// + stepped gain shunt-cap op-amp + leakage resonance + post-transformer 2nd-harmonic rectifier.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TransformerChannel {
-    // Precomputed sample-rate coefficients (updated on `reset`)
+    // Precomputed sample-rate coefficients (updated on `reset` or core switch)
     half_dt: f64,
+    last_f_g_slope: f64,
     cap_c_c: f64,
     cap_c_o: f64,
     res_a1: f64,
@@ -262,8 +384,9 @@ pub struct TransformerChannel {
     // Stage 1: Stepped gain op-amp shunt-cap state
     v_c: f64,
     v_op_prev: f64,
-    // Stage 2: Unified composite Steel/Nickel core flux & secondary voltage
+    // Stage 2: Unified composite Steel/Nickel core flux, hysteresis lag state & secondary voltage
     phi: f64,
+    phi_h: f64,
     v_prev: f64,
     // Stage 3: Leakage/winding 2nd-order SVF states
     res_ic1: f64,
@@ -276,17 +399,25 @@ pub struct TransformerChannel {
 }
 
 impl TransformerChannel {
+    #[inline]
+    fn update_cap_coeffs(&mut self, f_g_slope_hz: f64) {
+        if (self.last_f_g_slope - f_g_slope_hz).abs() < 1e-9 {
+            return;
+        }
+        self.last_f_g_slope = f_g_slope_hz;
+        let w_slope = TAU * f_g_slope_hz;
+        let w_z = w_slope * INV_G0;
+        let inv_dc = 1.0 / (1.0 + self.half_dt * w_z);
+        self.cap_c_c = (1.0 - self.half_dt * w_z) * inv_dc;
+        self.cap_c_o = (self.half_dt * w_slope) * inv_dc;
+    }
+
     pub fn reset(&mut self, os_sample_rate: f64) {
         let sr = os_sample_rate.max(8_000.0);
         let half_dt = 0.5 / sr;
         self.half_dt = half_dt;
-
-        // Precompute Stage 1 shunt-cap trapezoidal integrator coefficients
-        let w_slope = TAU * F_G_SLOPE_HZ;
-        let w_z = w_slope * INV_G0;
-        let inv_dc = 1.0 / (1.0 + half_dt * w_z);
-        self.cap_c_c = (1.0 - half_dt * w_z) * inv_dc;
-        self.cap_c_o = (half_dt * w_slope) * inv_dc;
+        self.last_f_g_slope = -1.0;
+        self.update_cap_coeffs(CORE_B_LEFT.f_g_slope_hz);
 
         // Precompute Stage 3 leakage/winding 2nd-order SVF LP coefficients
         let f_res = F_RES_HZ.min(0.45 * sr);
@@ -300,6 +431,7 @@ impl TransformerChannel {
         self.v_c = 0.0;
         self.v_op_prev = 0.0;
         self.phi = 0.0;
+        self.phi_h = 0.0;
         self.v_prev = 0.0;
         self.res_ic1 = 0.0;
         self.res_ic2 = 0.0;
@@ -318,59 +450,83 @@ impl TransformerChannel {
         x_lp: f64,
         g_step: f64,
         h2_mode: SecondHarmonicsMode,
+        core: &CoreParams,
     ) -> (f64, f64, f64) {
+        self.update_cap_coeffs(core.f_g_slope_hz);
         let half_dt = self.half_dt;
 
         // 0. Baseline unit AC coupling (keeps sub-1.5 Hz DC out of transformer flux integrator)
         let x_ac = self.ac_hp.process(x_lp);
 
         // 1. Stepped gain op-amp with shunt-leg AC capacitor C_g + pre-rail clamp
+        let vr_pre_pos = core.v_rail_pre * (1.0 + V_RAIL_PRE_ASYM);
+        let vr_pre_neg = core.v_rail_pre * (1.0 - V_RAIL_PRE_ASYM);
         let fb_gain = (g_step - INV_G0).max(0.0);
         let base_c = self.cap_c_c * self.v_c + self.cap_c_o * self.v_op_prev;
         let gx = g_step * x_ac;
         let mut v_op = soft_clamp_48(
             (gx - fb_gain * base_c) / (1.0 + fb_gain * self.cap_c_o),
-            V_RAIL_PRE_POS,
-            V_RAIL_PRE_NEG,
+            vr_pre_pos,
+            vr_pre_neg,
         );
         let mut v_c = base_c + self.cap_c_o * v_op;
-        v_op = soft_clamp_48(gx - fb_gain * v_c, V_RAIL_PRE_POS, V_RAIL_PRE_NEG);
+        v_op = soft_clamp_48(gx - fb_gain * v_c, vr_pre_pos, vr_pre_neg);
         v_c = base_c + self.cap_c_o * v_op;
         self.v_c = flush_denormal(v_c);
         self.v_op_prev = flush_denormal(v_op);
 
         // 2. Single Composite Steel/Nickel Core ODE (implicit trapezoidal + Newton-Raphson)
-        let w0 = TAU * F0_HZ;
-        let inv_p1 = 1.0 / PHI_1;
-        let r_lin = 1.0 + G_EDDY;
-        let base = self.phi + half_dt * self.v_prev;
+        let w0 = TAU * core.f0_hz;
+        let inv_p1 = 1.0 / core.phi1;
+        let r_lin = 1.0 + core.g_eddy;
+        let im_pos = core.i_max * (1.0 + I_MAX_ASYM);
+        let im_neg = core.i_max * (1.0 - I_MAX_ASYM);
+        let use_bw = core.g_bw > 0.0;
+        let inv_phi_c = 1.0 / core.phi_c;
+        let phi_prev = self.phi;
+        let phi_h_prev = self.phi_h;
+        let base = phi_prev + half_dt * self.v_prev;
         let mut v = self.v_prev;
         for _ in 0..7 {
             let p = base + half_dt * v;
-            let (exc1, dexc1) = softplus_odd_and_deriv(p, PHI_1, KNEE_1);
-            let (exc2, dexc2) = softplus_odd_and_deriv(p, PHI_2, KNEE_2);
+
+            // Optional rate-independent Dahl/Rayleigh minor-loop hysteresis lag
+            let (i_bw, di_bw_dv) = if use_bw {
+                let av = (v * v + 1e-10).sqrt();
+                let a_bw = half_dt * av * inv_phi_c;
+                let inv_1abw = 1.0 / (1.0 + a_bw);
+                let ph_new = (phi_h_prev * (1.0 - a_bw) + a_bw * (phi_prev + p)) * inv_1abw;
+                (core.g_bw * (p - ph_new), core.g_bw * half_dt * inv_1abw)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let (exc1, dexc1) = softplus_odd_and_deriv(p, core.phi1, core.knee1);
+            let (exc2, dexc2) = softplus_odd_and_deriv(p, core.phi2, KNEE_2);
             let u = p * inv_p1;
             let u2 = u * u;
-            let i_m1 = w0 * p + C3_1 * (u2 * u) + W_1 * exc1;
-            let di_m1 = w0 + 3.0 * C3_1 * inv_p1 * u2 + W_1 * dexc1;
-            let i_m2 = W_2 * exc2;
-            let di_m2 = W_2 * dexc2;
+            let u4 = u2 * u2;
+            let i_m1 = w0 * p + core.c3 * (u2 * u) + core.c5 * (u4 * u) + core.w1 * exc1 + i_bw;
+            let di_m1_dp =
+                w0 + (3.0 * core.c3 * u2 + 5.0 * core.c5 * u4) * inv_p1 + core.w1 * dexc1;
+            let i_m2 = core.w2 * exc2;
+            let di_m2_dp = core.w2 * dexc2;
             let r_dyn = r_lin + HYST_1 * dexc1;
 
             let v_v = (v_op - i_m1 - R_S2 * i_m2) / r_dyn;
             let i_tot = i_m1 + i_m2;
-            let di_tot = di_m1 + di_m2;
-            let v_hi = R_LOAD * (I_MAX_POS - i_tot);
-            let v_lo = R_LOAD * (-I_MAX_NEG - i_tot);
+            let di_tot_dv = half_dt * (di_m1_dp + di_m2_dp) + di_bw_dv;
+            let v_hi = R_LOAD * (im_pos - i_tot);
+            let v_lo = R_LOAD * (-im_neg - i_tot);
 
             let (f, df) = if v_v > v_hi {
-                (v - v_hi, 1.0 + half_dt * R_LOAD * di_tot)
+                (v - v_hi, 1.0 + R_LOAD * di_tot_dv)
             } else if v_v < v_lo {
-                (v - v_lo, 1.0 + half_dt * R_LOAD * di_tot)
+                (v - v_lo, 1.0 + R_LOAD * di_tot_dv)
             } else {
                 (
                     r_dyn * v + i_m1 + R_S2 * i_m2 - v_op,
-                    r_dyn + half_dt * (di_m1 + R_S2 * di_m2),
+                    r_dyn + half_dt * (di_m1_dp + R_S2 * di_m2_dp) + di_bw_dv,
                 )
             };
             let step = f / df;
@@ -380,22 +536,37 @@ impl TransformerChannel {
             }
         }
         let phi_new = base + half_dt * v;
+        let phi_h_new = if use_bw {
+            let av = (v * v + 1e-10).sqrt();
+            let a_bw = half_dt * av * inv_phi_c;
+            (phi_h_prev * (1.0 - a_bw) + a_bw * (phi_prev + phi_new)) / (1.0 + a_bw)
+        } else {
+            phi_new
+        };
         self.phi = flush_denormal(phi_new);
+        self.phi_h = flush_denormal(phi_h_new);
         self.v_prev = flush_denormal(v);
 
-        // 3. Transformer leakage/winding resonance (2nd-order TPT SVF LP)
+        // 3. Optional legacy 2.84 kHz SVF lowpass (tick continuously for click-free A/B switching)
         let v3_s = v - self.res_ic2;
         let v1_s = self.res_a1 * self.res_ic1 + self.res_a2 * v3_s;
-        let v2_s = self.res_ic2 + self.res_a2 * self.res_ic1 + self.res_a3 * v3_s;
+        let v2_svf = self.res_ic2 + self.res_a2 * self.res_ic1 + self.res_a3 * v3_s;
         self.res_ic1 = flush_denormal(2.0 * v1_s - self.res_ic1);
-        self.res_ic2 = flush_denormal(2.0 * v2_s - self.res_ic2);
+        self.res_ic2 = flush_denormal(2.0 * v2_svf - self.res_ic2);
+        let v_stage = if core.use_svf_lp { v2_svf } else { v };
 
         // 4. Post-transformer output op-amp rail clamp (±0.375 V, dead-flat peaks)
-        let rail_ratio = v2_s.abs() / V_RAIL_POST;
-        let v_post = soft_clamp_64(v2_s, V_RAIL_POST_POS, V_RAIL_POST_NEG);
+        let vr_post_pos = core.v_rail_post * (1.0 + V_RAIL_POST_ASYM);
+        let vr_post_neg = core.v_rail_post * (1.0 - V_RAIL_POST_ASYM);
+        let rail_ratio = v_stage.abs() / core.v_rail_post;
+        let v_post = if core.post_rail_eps > 0.0 {
+            hyp_clamp_asym(v_stage, vr_post_pos, vr_post_neg, core.post_rail_eps)
+        } else {
+            soft_clamp_64(v_stage, vr_post_pos, vr_post_neg)
+        };
 
         // 5. Level-compensated post-pad
-        let y_xfmr = (OUT_TRIM / g_step) * v_post;
+        let y_xfmr = (core.out_trim / g_step) * v_post;
 
         // 6. Post-transformer 2nd Harmonics precision rectifier (always tick DC blocker)
         let rect = (y_xfmr * y_xfmr + H2_EPS * H2_EPS).sqrt() - H2_EPS;
@@ -407,7 +578,7 @@ impl TransformerChannel {
             y_xfmr
         };
 
-        (y_out, (self.phi / PHI_1).abs(), rail_ratio)
+        (y_out, (self.phi / core.phi1).abs(), rail_ratio)
     }
 }
 
@@ -462,6 +633,7 @@ impl WeighterDsp {
         hpf_freq: HpfFreq,
         hpf_slope: HpfSlope,
         sat_on: bool,
+        core_model: CoreModel,
         step: SaturationStep,
         h2_mode: SecondHarmonicsMode,
         xover_freq: CrossoverFreq,
@@ -480,20 +652,20 @@ impl WeighterDsp {
         self.hpf[1].configure(hpf_freq, hpf_slope, 1, self.sample_rate);
 
         // 1. Analog LR4 crossover with LP/HP corner & Q tolerances
-        //    (+0.6% HP L, +0.5% HP R -> subtle -0.07 dB dip at ~1.6-2.0x crossover).
+        //    (produces exact ~-0.07 dB clarity dip at ~1.65x crossover: ~205 Hz on 125 Hz, ~320 Hz on 200 Hz).
         let (fc_l, fc_r) = xover_freq.calibrated_hz_lr();
         self.xover[0].set_params_analog(
             fc_l,
-            fc_l * 1.006_0,
-            0.711_1,
-            0.703_6,
+            fc_l * 0.997_83,
+            0.710_81,
+            0.702_19,
             self.sample_rate,
         );
         self.xover[1].set_params_analog(
             fc_r,
-            fc_r * 1.005_0,
-            0.707_5,
-            0.706_8,
+            fc_r * 0.999_19,
+            0.706_37,
+            0.706_77,
             self.sample_rate,
         );
 
@@ -511,21 +683,23 @@ impl WeighterDsp {
         let (lp_l_raw, hp_l) = self.xover[0].split(xl);
         let (lp_r_raw, hp_r) = self.xover[1].split(xr);
 
-        // Subtle `-55.2 dB` low-band stereo focus bleed
-        let lp_l = lp_l_raw + LOW_BAND_MONO_BLEED * lp_r_raw;
-        let lp_r = lp_r_raw + LOW_BAND_MONO_BLEED * lp_l_raw;
+        // Subtle `-55.2 dB` low-band stereo focus bleed + `-0.032 dB` analog low-band insertion trim
+        let lp_l = (lp_l_raw + LOW_BAND_MONO_BLEED * lp_r_raw) * 0.996_31;
+        let lp_r = (lp_r_raw + LOW_BAND_MONO_BLEED * lp_l_raw) * 0.996_40;
 
         let g_step = db_to_lin(STEP_DRIVE_DB[step.index()]);
+        let core_l = core_model.core_for_channel(0);
+        let core_r = core_model.core_for_channel(1);
 
         let (sat_l, sat_r, dry_lp_l, dry_lp_r, high_l, high_r, flux_pk, rail_pk) = match oversample {
             OversampleMode::Off => {
                 let (yl, fl, rl) = if sat_on {
-                    self.xfmr[0].process_sample(lp_l, g_step, h2_mode)
+                    self.xfmr[0].process_sample(lp_l, g_step, h2_mode, core_l)
                 } else {
                     (lp_l, 0.0, 0.0)
                 };
                 let (yr, fr, rr) = if sat_on {
-                    self.xfmr[1].process_sample(lp_r, g_step, h2_mode)
+                    self.xfmr[1].process_sample(lp_r, g_step, h2_mode, core_r)
                 } else {
                     (lp_r, 0.0, 0.0)
                 };
@@ -541,6 +715,7 @@ impl WeighterDsp {
                     sat_on,
                     g_step,
                     h2_mode,
+                    core_l,
                     &self.tables.x2,
                 );
                 let (yr, fr, rr) = Self::process_channel_os::<2>(
@@ -550,6 +725,7 @@ impl WeighterDsp {
                     sat_on,
                     g_step,
                     h2_mode,
+                    core_r,
                     &self.tables.x2,
                 );
                 (yl, yr, dl, dr, hl, hr, fl.max(fr), rl.max(rr))
@@ -564,6 +740,7 @@ impl WeighterDsp {
                     sat_on,
                     g_step,
                     h2_mode,
+                    core_l,
                     &self.tables.x4,
                 );
                 let (yr, fr, rr) = Self::process_channel_os::<4>(
@@ -573,6 +750,7 @@ impl WeighterDsp {
                     sat_on,
                     g_step,
                     h2_mode,
+                    core_r,
                     &self.tables.x4,
                 );
                 (yl, yr, dl, dr, hl, hr, fl.max(fr), rl.max(rr))
@@ -608,6 +786,7 @@ impl WeighterDsp {
         sat_on: bool,
         g_step: f64,
         h2_mode: SecondHarmonicsMode,
+        core: &CoreParams,
         branches: &[[f64; 8]; R],
     ) -> (f64, f64, f64) {
         let mut sub = [0.0_f64; R];
@@ -616,7 +795,7 @@ impl WeighterDsp {
         let mut rl_max = 0.0_f64;
         if sat_on {
             for s in &mut sub {
-                let (y, fl, rl) = xfmr.process_sample(*s, g_step, h2_mode);
+                let (y, fl, rl) = xfmr.process_sample(*s, g_step, h2_mode, core);
                 *s = y;
                 if fl > fl_max {
                     fl_max = fl;
@@ -653,6 +832,16 @@ fn soft_clamp_48(x: f64, lim_p: f64, lim_n: f64) -> f64 {
     let r16 = r8 * r8;
     let r48 = r16 * r16 * r16;
     x / (1.0 + r48).powf(1.0 / 48.0)
+}
+
+/// Smooth `C^inf` asymmetric hyperbolic op-amp rail clamp: linear below the rail with a crisp
+/// `eps`-wide transition into dead-flat `[-lim_n, +lim_p]` clamping (zero `powf` calls).
+#[inline]
+fn hyp_clamp_asym(x: f64, lim_p: f64, lim_n: f64, eps: f64) -> f64 {
+    let e2 = eps * eps;
+    let a = x + lim_n;
+    let b = x - lim_p;
+    0.5 * ((a * a + e2).sqrt() - (b * b + e2).sqrt() + (lim_p - lim_n))
 }
 
 /// Fast rational asymmetric rail clamp `x / (1 + |x/lim|^64)^(1/64)` (zero `powf` outside knee).

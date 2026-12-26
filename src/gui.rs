@@ -5,7 +5,7 @@ use truce::prelude::*;
 use truce_egui::EditorUi;
 
 use crate::crossover::{CrossoverFreq, HpfFreq, HpfSlope};
-use crate::dsp::SecondHarmonicsMode;
+use crate::dsp::{CoreModel, SecondHarmonicsMode};
 use crate::oversample::OversampleMode;
 use crate::{WeighterParams, WeighterParamsParamId as P};
 
@@ -72,11 +72,38 @@ impl EditorUi<WeighterParams> for WeighterUi {
             );
         }
 
-        // Top-right Oversampling pills (1x / 2x / 4x)
+        // Top-right Model A/B switch + Oversampling pills (1x / 2x / 4x)
         let os_current = state.params().oversample.value();
+        let model_current = state.params().core_model.value();
         let pill_w = 34.0;
         let pill_h = 22.0;
-        let mut px = header.right() - 18.0 - (pill_w + 4.0) * 3.0;
+        let os_start_x = header.right() - 18.0 - (pill_w + 4.0) * 3.0;
+
+        // Model A / B pills positioned cleanly left of OS
+        let ab_w = 28.0;
+        let mut mx = os_start_x - 36.0 - (ab_w + 4.0) * 2.0;
+        ui.painter().text(
+            egui::pos2(mx - 8.0, header.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "CORE",
+            egui::FontId::proportional(10.5),
+            TEXT_DIM,
+        );
+        for (idx, mdl) in CoreModel::ALL.iter().enumerate() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(mx, header.center().y - pill_h * 0.5),
+                egui::vec2(ab_w, pill_h),
+            );
+            let active = *mdl == model_current;
+            let accent = if *mdl == CoreModel::ModelA { LED_AMBER } else { ACCENT_RED };
+            let resp = draw_pill(ui, r, ("core_model", idx), mdl.label(), active, accent);
+            if resp.clicked() {
+                state.automate(P::CoreModel, idx as f64);
+            }
+            mx += ab_w + 4.0;
+        }
+
+        let mut px = os_start_x;
         ui.painter().text(
             egui::pos2(px - 8.0, header.center().y),
             egui::Align2::RIGHT_CENTER,
