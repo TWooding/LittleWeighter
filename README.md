@@ -42,6 +42,9 @@ Little Weighter processes audio in three stages from left to right:
 - **CORE FLUX / RAIL DRIVE:** Shows transformer core flux drive and output stage clipping.
 - **IN TRIM / OUT TRIM (`-18` to `+18 dB`):** Input drive trim and output level trim.
 - **MIX (`0–100%`):** Dry/wet parallel blend.
+- **CORE (`A / B`):** Switches between two transformer core voicings (`B` default):
+  - **A:** Smoother upper-harmonic roll-off with a softer output rail knee.
+  - **B:** Wideband zero-lag transformer path with a crisper output rail and more harmonic edge.
 - **OS (`1x / 2x / 4x`):** Oversampling for alias-free harmonics at heavier drive settings.
 
 ## Starting Points
