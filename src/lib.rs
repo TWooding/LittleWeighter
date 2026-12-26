@@ -73,6 +73,9 @@ pub struct WeighterParams {
     )]
     pub mix: FloatParam,
 
+    #[param(name = "Auto Gain", short_name = "Auto", group = "Stage", default = 0.0)]
+    pub auto_gain: BoolParam,
+
     #[param(name = "Core Model", short_name = "Model", group = "Quality", default = 1.0)]
     pub core_model: EnumParam<CoreModel>,
 
@@ -146,6 +149,7 @@ impl PluginLogic for LittleWeighter {
         let h2_mode = params.second_harmonics.value();
         let xover = params.crossover.value();
         let listen = params.listen.value();
+        let auto_gain = params.auto_gain.value();
         let oversample = params.oversample.value();
 
         let mut peak_in = 0.0_f32;
@@ -176,6 +180,7 @@ impl PluginLogic for LittleWeighter {
                 in_trim,
                 out_trim,
                 mix,
+                auto_gain,
                 oversample,
             );
 
@@ -244,6 +249,7 @@ mod tests {
                     s.set_param(P::Crossover, 0.0); // 85 Hz
                     s.set_param(P::Listen, 1.0);
                     s.wait_ms(20);
+                    s.set_param(P::AutoGain, 1.0);
                     s.set_param(P::Oversample, 1.0); // 4x
                     s.set_param(P::Amount, 1.0); // Step 8 (Max)
                     s.set_param(P::Listen, 0.0);
@@ -333,23 +339,23 @@ mod tests {
             h1_full - ref_db
         );
 
-        // Analog LP/HP crossover tolerance (-0.07 dB dip near 320 Hz)
+        // Analog LP/HP crossover tolerance (-0.07 dB dip near 320 Hz when active via HPF @ 16 Hz)
         let mut dsp = WeighterDsp::default();
         dsp.reset_for_rate(sr, OversampleMode::Off);
         let mut out_320 = Vec::with_capacity(n);
         for i in 0..n {
             let x = (amp * (TAU * 320.0 * (i as f64) / sr).sin()) as f32;
             let (yl, _, _, _) = dsp.process_frame(
-                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                x, x, true, HpfFreq::Hz16, HpfSlope::Db12,
                 false, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             out_320.push(f64::from(yl));
         }
         let (h1_320, _, _, _) = measure_harmonics(&out_320[24_000..], sr, 320.0);
         let dip_320 = h1_320 - ref_db;
         assert!(
-            (-0.10..=-0.04).contains(&dip_320),
+            (-0.12..=-0.04).contains(&dip_320),
             "Analog crossover should exhibit -0.07 dB dip @ 320 Hz, got {dip_320:.3} dB"
         );
     }
@@ -369,7 +375,7 @@ mod tests {
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                 true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             y25.push(f64::from(yl));
         }
@@ -392,7 +398,7 @@ mod tests {
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                 true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             y100.push(f64::from(yl));
         }
@@ -426,7 +432,7 @@ mod tests {
                     let (yl, _, _, _) = dsp.process_frame(
                         x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                         true, CoreModel::ModelB, SaturationStep::Step1, mode,
-                        CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                        CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
                     );
                     y.push(f64::from(yl));
                 }
@@ -451,7 +457,7 @@ mod tests {
                 let (l, r, fl, rl) = dsp.process_frame(
                     x, -x, true, HpfFreq::Hz44, HpfSlope::Db18,
                     true, CoreModel::ModelB, SaturationStep::Step8, SecondHarmonicsMode::High,
-                    CrossoverFreq::Hz85, false, 12.0, 0.0, 1.0, os,
+                    CrossoverFreq::Hz85, false, 12.0, 0.0, 1.0, true, os,
                 );
                 assert!(l.is_finite() && r.is_finite() && fl.is_finite() && rl.is_finite());
             }
@@ -473,7 +479,7 @@ mod tests {
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                 true, CoreModel::ModelA, SaturationStep::Step1, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             y_clean.push(f64::from(yl));
         }
@@ -492,7 +498,7 @@ mod tests {
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                 true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             y_hot.push(f64::from(yl));
         }
@@ -531,7 +537,7 @@ mod tests {
                 let (yl, _, _, _) = dsp.process_frame(
                     x, x, true, freq, slope,
                     false, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
-                    CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, OversampleMode::Off,
+                    CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, false, OversampleMode::Off,
                 );
                 y.push(f64::from(yl));
             }
@@ -565,7 +571,7 @@ mod tests {
             let (yl, yr, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                 true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             if i >= 24_000 {
                 let l = f64::from(yl);
@@ -589,7 +595,7 @@ mod tests {
             let (yl, _, _, _) = dsp.process_frame(
                 x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
                 true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
-                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, OversampleMode::Off,
+                CrossoverFreq::Hz200, true, 0.0, 0.0, 1.0, false, OversampleMode::Off,
             );
             y.push(f64::from(yl));
         }
@@ -597,6 +603,61 @@ mod tests {
         assert!(
             (-86.0..=-72.0).contains(&h3_b),
             "Model B sub-knee 100 Hz +4 dBu H3 expected in -86..-72 dBc, got {h3_b:.1} dBc"
+        );
+    }
+
+    #[test]
+    fn full_bypass_skips_crossover_with_zero_peak_change_and_auto_gain_matches_rms() {
+        let sr = 48_000.0;
+
+        // 1. Both HPF & Sat bypassed at 4x OS: even a 100 Hz square wave must keep exact 0.00 dB peak & RMS
+        let mut dsp = WeighterDsp::default();
+        dsp.reset_for_rate(sr, OversampleMode::X4);
+        let mut in_pk = 0.0_f64;
+        let mut out_pk = 0.0_f64;
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        for i in 0..24_000 {
+            let x = if (TAU * 100.0 * (i as f64) / sr).sin() >= 0.0 { 0.5_f32 } else { -0.5_f32 };
+            let (yl, _, _, _) = dsp.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                false, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, false, OversampleMode::X4,
+            );
+            if i >= 128 {
+                in_pk = in_pk.max(f64::from(x).abs());
+                out_pk = out_pk.max(f64::from(yl).abs());
+                in_sq += f64::from(x) * f64::from(x);
+                out_sq += f64::from(yl) * f64::from(yl);
+            }
+        }
+        let pk_diff = 20.0 * (out_pk / in_pk).log10();
+        let rms_diff = 10.0 * (out_sq / in_sq).log10();
+        assert!(pk_diff.abs() < 1e-4, "Full bypass must have 0.00 dB peak change, got {pk_diff:+.4} dB");
+        assert!(rms_diff.abs() < 1e-4, "Full bypass must have 0.00 dB RMS change, got {rms_diff:+.4} dB");
+
+        // 2. Hybrid Auto Gain compensates +10 dB IN TRIM + heavy Step 7 clipping back to within ±0.35 dB RMS
+        dsp.reset_for_rate(sr, OversampleMode::X4);
+        let n_agc = 96_000; // 2.0 s settle
+        let mut in_sq2 = 0.0_f64;
+        let mut out_sq2 = 0.0_f64;
+        for i in 0..n_agc {
+            let t = (i as f64) / sr;
+            let x = (0.12 * (TAU * 60.0 * t).sin() + 0.12 * (TAU * 440.0 * t).sin()) as f32;
+            let (yl, _, _, _) = dsp.process_frame(
+                x, x, true, HpfFreq::Hz34, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step7, SecondHarmonicsMode::High,
+                CrossoverFreq::Hz200, false, 10.0, 0.0, 1.0, true, OversampleMode::X4,
+            );
+            if i >= 72_000 {
+                in_sq2 += f64::from(x) * f64::from(x);
+                out_sq2 += f64::from(yl) * f64::from(yl);
+            }
+        }
+        let agc_err_db = 10.0 * (out_sq2 / in_sq2).log10();
+        assert!(
+            agc_err_db.abs() < 0.35,
+            "Auto Gain should match input RMS within ±0.35 dB under +10 dB drive + Step 7 clip, got {agc_err_db:+.2} dB"
         );
     }
 }

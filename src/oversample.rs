@@ -106,13 +106,14 @@ impl PolyphaseTables {
     }
 }
 
-/// Zero-allocation per-channel polyphase FIR oversampler + 7-sample dry/high-band alignment delay.
+/// Zero-allocation per-channel polyphase FIR oversampler + 7-sample alignment delays.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ChannelOversampler {
     up_hist: [f64; TAPS],
     down_hist: [[f64; TAPS]; 4],
     high_delay: [f64; LATENCY],
     low_delay: [f64; LATENCY],
+    raw_delay: [f64; LATENCY],
     cursor: usize,
 }
 
@@ -123,23 +124,26 @@ impl ChannelOversampler {
         self.down_hist = [[0.0; TAPS]; 4];
         self.high_delay = [0.0; LATENCY];
         self.low_delay = [0.0; LATENCY];
+        self.raw_delay = [0.0; LATENCY];
         self.cursor = 0;
     }
 
-    /// Delays `(low_dry, high)` by the exact 7-sample FIR latency so `low_sat + high_delayed`
-    /// and dry/wet Mix both sum phase-coherently.
+    /// Delays `(low_dry, high, raw_in)` by the exact 7-sample FIR latency so crossover recombination,
+    /// hard bypass, dry/wet Mix, and auto-gain reference remain sample-aligned.
     #[inline]
     #[must_use]
-    pub fn delay_pair(&mut self, low: f64, high: f64) -> (f64, f64) {
+    pub fn delay_triple(&mut self, low: f64, high: f64, raw: f64) -> (f64, f64, f64) {
         let d_low = self.low_delay[self.cursor];
         let d_high = self.high_delay[self.cursor];
+        let d_raw = self.raw_delay[self.cursor];
         self.low_delay[self.cursor] = low;
         self.high_delay[self.cursor] = high;
+        self.raw_delay[self.cursor] = raw;
         self.cursor += 1;
         if self.cursor >= LATENCY {
             self.cursor = 0;
         }
-        (d_low, d_high)
+        (d_low, d_high, d_raw)
     }
 
     #[inline]
