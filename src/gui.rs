@@ -499,14 +499,14 @@ impl WeighterUi {
         let bar_r = rect.right() - 16.0;
         draw_meter_bar(
             painter,
-            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 42.0), egui::pos2(bar_r, rect.top() + 52.0)),
+            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 40.0), egui::pos2(bar_r, rect.top() + 48.0)),
             "CORE FLUX",
             (self.smoothed_flux / 1.15).clamp(0.0, 1.0),
             LED_AMBER,
         );
         draw_meter_bar(
             painter,
-            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 72.0), egui::pos2(bar_r, rect.top() + 82.0)),
+            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 66.0), egui::pos2(bar_r, rect.top() + 74.0)),
             "RAIL DRIVE",
             (self.smoothed_rail / 1.5).clamp(0.0, 1.0),
             ACCENT_RED,
@@ -518,7 +518,7 @@ impl WeighterUi {
             state,
             P::InputTrim,
             0.5,
-            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 106.0), egui::pos2(bar_r, rect.top() + 134.0)),
+            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 90.0), egui::pos2(bar_r, rect.top() + 116.0)),
             "IN TRIM",
             format!("{:+.1} dB", state.params().input_trim.value()),
         );
@@ -527,7 +527,7 @@ impl WeighterUi {
             state,
             P::OutputTrim,
             0.5,
-            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 148.0), egui::pos2(bar_r, rect.top() + 176.0)),
+            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 124.0), egui::pos2(bar_r, rect.top() + 150.0)),
             "OUT TRIM",
             format!("{:+.1} dB", state.params().output_trim.value()),
         );
@@ -536,10 +536,21 @@ impl WeighterUi {
             state,
             P::Mix,
             1.0,
-            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 190.0), egui::pos2(bar_r, rect.top() + 218.0)),
+            egui::Rect::from_min_max(egui::pos2(bar_l, rect.top() + 158.0), egui::pos2(bar_r, rect.top() + 184.0)),
             "MIX",
             format!("{:.0}%", state.params().mix.value() * 100.0),
         );
+
+        // Auto Gain toggle aligned horizontally with the bottom button row of the other 3 sections
+        let auto_on = state.params().auto_gain.value();
+        let auto_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.bottom() - 36.0),
+            egui::vec2(bar_r - bar_l, 26.0),
+        );
+        let auto_resp = draw_pill(ui, auto_rect, "auto_gain_btn", "AUTO GAIN", auto_on, LED_AMBER);
+        if auto_resp.clicked() {
+            state.automate(P::AutoGain, if auto_on { 0.0 } else { 1.0 });
+        }
     }
 }
 
@@ -704,39 +715,62 @@ fn draw_slider_row(
     val_text: String,
 ) {
     let track = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top() + 15.0),
+        egui::pos2(rect.left(), rect.top() + 14.0),
         egui::pos2(rect.right(), rect.bottom()),
     );
+    // Full-row hit box (`26 px` tall) makes grabbing reliable without pixel hunting
     let resp = ui.interact(
-        track,
+        rect,
         ui.make_persistent_id(("slider", label)),
         egui::Sense::click_and_drag(),
     );
-    let norm = state.get_param(param);
+
+    if resp.hovered() || resp.dragged_by(egui::PointerButton::Primary) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+
+    let mut norm = f64::from(state.get_param(param));
+    let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl);
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
         state.begin_edit(param);
     }
-    if (resp.dragged() || resp.clicked())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let new_norm = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
-        state.set_param(param, f64::from(new_norm));
+    if resp.dragged_by(egui::PointerButton::Primary) {
+        let delta = resp.drag_delta();
+        let move_px = f64::from(delta.x - delta.y * 0.35);
+        if move_px.abs() > 0.0 {
+            // Smooth relative drag (~280 px full sweep; 6x finer with Shift/Ctrl held)
+            let span_px = if fine { 1680.0 } else { 280.0 };
+            norm = (norm + move_px / span_px).clamp(0.0, 1.0);
+            state.set_param(param, norm);
+        }
     }
     if resp.drag_stopped_by(egui::PointerButton::Primary) {
         state.end_edit(param);
     }
+
     if resp.double_clicked() || resp.secondary_clicked() {
+        norm = default_norm;
         state.automate(param, default_norm);
+    } else if resp.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.1 {
+            // Scroll wheel nudges smoothly (~0.5 dB normal, ~0.1 dB with Shift/Ctrl)
+            let step = if fine { 0.1 / 36.0 } else { 0.5 / 36.0 };
+            let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+            norm = (norm + dir * step).clamp(0.0, 1.0);
+            state.automate(param, norm);
+        }
     }
 
+    let active = resp.hovered() || resp.dragged_by(egui::PointerButton::Primary);
     let painter = ui.painter();
     painter.text(
         egui::pos2(rect.left(), rect.top() + 5.0),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(9.5),
-        TEXT_DIM,
+        if active { TEXT_WHITE } else { TEXT_DIM },
     );
     painter.text(
         egui::pos2(rect.right(), rect.top() + 5.0),
@@ -746,7 +780,9 @@ fn draw_slider_row(
         TEXT_WHITE,
     );
     painter.rect_filled(track, 3.0, BG_PANEL);
-    let fill_w = track.width() * norm.clamp(0.0, 1.0);
+
+    let norm_f = (norm as f32).clamp(0.0, 1.0);
+    let fill_w = track.width() * norm_f;
     if fill_w > 0.5 {
         painter.rect_filled(
             egui::Rect::from_min_size(track.min, egui::vec2(fill_w, track.height())),
@@ -754,5 +790,27 @@ fn draw_slider_row(
             ACCENT_RED,
         );
     }
-    painter.rect_stroke(track, 3.0, egui::Stroke::new(1.0, BORDER_SUBTLE), egui::StrokeKind::Inside);
+
+    // Center 0 dB reference tick for bipolar sliders (IN TRIM / OUT TRIM)
+    if (default_norm - 0.5).abs() < 1e-6 {
+        let cx = track.center().x;
+        painter.line_segment(
+            [egui::pos2(cx, track.top() + 1.0), egui::pos2(cx, track.bottom() - 1.0)],
+            egui::Stroke::new(1.0, KNOB_RING),
+        );
+    }
+
+    // Crisp handle line at current value for tactile drag feedback
+    let hx = (track.left() + fill_w).clamp(track.left() + 1.5, track.right() - 1.5);
+    painter.line_segment(
+        [egui::pos2(hx, track.top() + 1.0), egui::pos2(hx, track.bottom() - 1.0)],
+        egui::Stroke::new(if active { 2.0 } else { 1.5 }, TEXT_WHITE),
+    );
+
+    painter.rect_stroke(
+        track,
+        3.0,
+        egui::Stroke::new(1.0, if active { KNOB_RING } else { BORDER_SUBTLE }),
+        egui::StrokeKind::Inside,
+    );
 }
