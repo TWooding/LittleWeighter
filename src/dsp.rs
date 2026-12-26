@@ -6,14 +6,14 @@
 //!      8 drive steps while keeping capacitor charge bounded under heavy overdrive.
 //!   3. Single Composite Steel/Nickel Transformer Core ODE (single magnetic flux state `Phi`):
 //!      Implicit trapezoidal + Newton-Raphson solver combining Nickel lamination knee (`~0.96 mVs`),
-//!      Steel lamination knee (`~2.09 mVs`), and op-amp driver current-limit collapse (`±I_max`).
-//!   4. Transformer Leakage/Winding Resonance (`2.84 kHz`, `Q ≈ 1.51` 2nd-order TPT SVF).
-//!   5. Post-Transformer Output Op-Amp Rail Ceiling (`±V_rail_post ≈ ±0.375 V`).
-//!   6. Level-Compensated Post-Pad (`out_trim / G_step`).
-//!   7. Post-Transformer 2nd Harmonics (`Off / Low / High`): AC-coupled precision full-wave rectifier
+//!      rate-independent Dahl/Rayleigh hysteresis, 5th-order permeability curvature, Steel knee,
+//!      and op-amp driver current-limit collapse (`±I_max`).
+//!   4. Driver & Output Buffer Voltage-Domain Nonlinearity + Hyperbolic Op-Amp Rail Ceiling (`±0.375 V`).
+//!   5. Level-Compensated Post-Pad (`out_trim / G_step`).
+//!   6. Post-Transformer 2nd Harmonics (`Off / Low / High`): AC-coupled precision full-wave rectifier
 //!      `sqrt(y^2 + eps^2) - eps` (`-54 dBc` Low / `-46 dBc` High).
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicU32, Ordering};
 use truce::prelude::*;
 
@@ -32,17 +32,15 @@ const KNEE_2: f64 = 0.013_214e-3;
 const I_MAX_ASYM: f64 = -0.065_000;
 const R_LOAD: f64 = 7.722_861;
 const R_S2: f64 = 0.085_116;
-const F_RES_HZ: f64 = 2_840.190;
-const Q_RES: f64 = 1.513_648;
 const V_RAIL_POST_ASYM: f64 = 0.000_555;
 
 /// Selectable transformer core model for instant A/B comparison.
 #[derive(ParamEnum, Debug, Default)]
 pub enum CoreModel {
-    #[name = "Model A (Smooth SVF)"]
+    #[name = "Model A (Wideband)"]
     ModelA,
     #[default]
-    #[name = "Model B (Wideband)"]
+    #[name = "Model B (Mid Def)"]
     ModelB,
 }
 
@@ -79,78 +77,33 @@ pub struct CoreParams {
     pub phi1: f64,
     pub w1: f64,
     pub knee1: f64,
-    pub c3: f64,
     pub c5: f64,
     pub g_eddy: f64,
-    /// Rate-independent Dahl/Rayleigh magnetic hysteresis gain (`0.0` disables lag).
+    /// Rate-independent Dahl/Rayleigh magnetic hysteresis gain.
     pub g_bw: f64,
     /// Characteristic flux scale of the minor hysteresis loop (`Vs`).
     pub phi_c: f64,
     pub phi2: f64,
     pub w2: f64,
     pub i_max: f64,
+    /// Internal driver voltage-domain cubic/quintic nonlinearity (`+0°` midrange presence).
+    pub a_v3: f64,
+    pub a_v5: f64,
+    /// Full-scale output stage subtle cubic warmth (`+0°` frequency-independent definition).
+    pub a_y3: f64,
     pub v_rail_post: f64,
-    pub out_trim: f64,
-    /// Enables the 2.84 kHz SVF lowpass (false = wideband zero-lag transformer path).
-    pub use_svf_lp: bool,
-    /// Hyperbolic post-rail knee width (`0.0` uses p=64 soft clamp).
     pub post_rail_eps: f64,
+    pub out_trim: f64,
 }
 
-/// Model A (Left): Previous stereo + hysteresis model (2.84 kHz SVF + p=64 rail).
+/// Model A (Left): Previous wideband stereo + hysteresis model (flux-only sub-rail harmonics).
 const CORE_A_LEFT: CoreParams = CoreParams {
     f_g_slope_hz: 1.424_704,
     v_rail_pre: 0.469_938,
     f0_hz: 1.588_917,
     phi1: 0.976_140e-3,
     w1: 36.828_382,
-    knee1: 0.054_999e-3,
-    c3: 0.000_651,
-    c5: 0.0,
-    g_eddy: 0.004_898,
-    g_bw: 0.654_884,
-    phi_c: 0.121_757e-3,
-    phi2: 1.723_991e-3,
-    w2: 382.595_689,
-    i_max: 0.261_688,
-    v_rail_post: 0.374_910,
-    out_trim: 1.014_967,
-    use_svf_lp: true,
-    post_rail_eps: 0.0,
-};
-
-/// Model A (Right): Previous stereo + hysteresis tolerance pair (2.84 kHz SVF + p=64 rail).
-const CORE_A_RIGHT: CoreParams = CoreParams {
-    f_g_slope_hz: 1.395_061,
-    v_rail_pre: 0.467_233,
-    f0_hz: 1.644_140,
-    phi1: 0.953_898e-3,
-    w1: 41.138_067,
-    knee1: 0.009_670e-3,
-    c3: 0.000_498,
-    c5: 0.0,
-    g_eddy: 0.005_607,
-    g_bw: 0.620_804,
-    phi_c: 0.117_522e-3,
-    phi2: 1.650_000e-3,
-    w2: 398.082_458,
-    i_max: 0.240_778,
-    v_rail_post: 0.374_348,
-    out_trim: 1.015_936,
-    use_svf_lp: true,
-    post_rail_eps: 0.0,
-};
-
-/// Model B (Left): Wideband zero-lag stereo transformer with Rayleigh hysteresis, 5th-order
-/// Nickel permeability curvature, sharp hyperbolic op-amp rail, and balanced open low-band trim.
-const CORE_B_LEFT: CoreParams = CoreParams {
-    f_g_slope_hz: 1.424_704,
-    v_rail_pre: 0.469_938,
-    f0_hz: 1.588_917,
-    phi1: 0.976_140e-3,
-    w1: 36.828_382,
     knee1: 0.035_566e-3,
-    c3: 0.0,
     c5: 0.000_668,
     g_eddy: 0.004_898,
     g_bw: 1.270_284,
@@ -158,21 +111,22 @@ const CORE_B_LEFT: CoreParams = CoreParams {
     phi2: 1.723_991e-3,
     w2: 382.595_689,
     i_max: 0.261_688,
+    a_v3: 0.0,
+    a_v5: 0.0,
+    a_y3: 0.0,
     v_rail_post: 0.374_910,
-    out_trim: 1.013_300,
-    use_svf_lp: false,
     post_rail_eps: 0.001_0,
+    out_trim: 1.013_300,
 };
 
-/// Model B (Right): Wideband analog stereo tolerance pair.
-const CORE_B_RIGHT: CoreParams = CoreParams {
+/// Model A (Right): Previous wideband stereo tolerance pair.
+const CORE_A_RIGHT: CoreParams = CoreParams {
     f_g_slope_hz: 1.395_061,
     v_rail_pre: 0.467_233,
     f0_hz: 1.644_140,
     phi1: 0.953_898e-3,
     w1: 41.138_067,
     knee1: 0.014_866e-3,
-    c3: 0.0,
     c5: 0.000_878,
     g_eddy: 0.005_607,
     g_bw: 0.729_868,
@@ -180,10 +134,58 @@ const CORE_B_RIGHT: CoreParams = CoreParams {
     phi2: 1.650_000e-3,
     w2: 398.082_458,
     i_max: 0.240_778,
+    a_v3: 0.0,
+    a_v5: 0.0,
+    a_y3: 0.0,
     v_rail_post: 0.374_348,
-    out_trim: 1.011_000,
-    use_svf_lp: false,
     post_rail_eps: 0.001_0,
+    out_trim: 1.011_000,
+};
+
+/// Model B (Left): Hybrid blend of Model A clarity/accuracy and voltage-domain driver thickness.
+const CORE_B_LEFT: CoreParams = CoreParams {
+    f_g_slope_hz: 1.424_704,
+    v_rail_pre: 0.469_938,
+    f0_hz: 1.588_917,
+    phi1: 0.976_140e-3,
+    w1: 36.828_382,
+    knee1: 0.035_566e-3,
+    c5: 0.000_668,
+    g_eddy: 0.004_898,
+    g_bw: 1.270_284,
+    phi_c: 0.427_689e-3,
+    phi2: 1.723_991e-3,
+    w2: 382.595_689,
+    i_max: 0.261_688,
+    a_v3: 0.002_505,
+    a_v5: 0.026_950,
+    a_y3: 0.001_210,
+    v_rail_post: 0.374_925,
+    post_rail_eps: 0.000_820,
+    out_trim: 1.013_300,
+};
+
+/// Model B (Right): Hybrid analog stereo tolerance pair.
+const CORE_B_RIGHT: CoreParams = CoreParams {
+    f_g_slope_hz: 1.395_061,
+    v_rail_pre: 0.467_233,
+    f0_hz: 1.644_140,
+    phi1: 0.953_898e-3,
+    w1: 41.138_067,
+    knee1: 0.014_866e-3,
+    c5: 0.000_878,
+    g_eddy: 0.005_607,
+    g_bw: 0.729_868,
+    phi_c: 0.177_864e-3,
+    phi2: 1.650_000e-3,
+    w2: 398.082_458,
+    i_max: 0.240_778,
+    a_v3: 0.002_307,
+    a_v5: 0.023_287,
+    a_y3: 0.001_289,
+    v_rail_post: 0.373_925,
+    post_rail_eps: 0.000_720,
+    out_trim: 1.011_000,
 };
 
 /// 8-position stepped pre-drive gains (dB relative to Step 5 = 0 dB).
@@ -369,7 +371,7 @@ impl UiTelemetry {
 }
 
 /// Per-channel single-core composite Steel/Nickel transformer saturation state
-/// + stepped gain shunt-cap op-amp + leakage resonance + post-transformer 2nd-harmonic rectifier.
+/// + stepped gain shunt-cap op-amp + driver/output voltage nonlinearity + 2nd-harmonic rectifier.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TransformerChannel {
     // Precomputed sample-rate coefficients (updated on `reset` or core switch)
@@ -377,9 +379,6 @@ pub struct TransformerChannel {
     last_f_g_slope: f64,
     cap_c_c: f64,
     cap_c_o: f64,
-    res_a1: f64,
-    res_a2: f64,
-    res_a3: f64,
 
     // Stage 1: Stepped gain op-amp shunt-cap state
     v_c: f64,
@@ -388,9 +387,6 @@ pub struct TransformerChannel {
     phi: f64,
     phi_h: f64,
     v_prev: f64,
-    // Stage 3: Leakage/winding 2nd-order SVF states
-    res_ic1: f64,
-    res_ic2: f64,
 
     // Post-transformer 2nd-harmonic rectifier DC-blocking 1-pole HPF
     h2_dc: OnePoleHp,
@@ -419,22 +415,11 @@ impl TransformerChannel {
         self.last_f_g_slope = -1.0;
         self.update_cap_coeffs(CORE_B_LEFT.f_g_slope_hz);
 
-        // Precompute Stage 3 leakage/winding 2nd-order SVF LP coefficients
-        let f_res = F_RES_HZ.min(0.45 * sr);
-        let g_svf = (PI * f_res / sr).tan();
-        let k_svf = 1.0 / Q_RES;
-        let a1 = 1.0 / (1.0 + g_svf * (g_svf + k_svf));
-        self.res_a1 = a1;
-        self.res_a2 = g_svf * a1;
-        self.res_a3 = g_svf * self.res_a2;
-
         self.v_c = 0.0;
         self.v_op_prev = 0.0;
         self.phi = 0.0;
         self.phi_h = 0.0;
         self.v_prev = 0.0;
-        self.res_ic1 = 0.0;
-        self.res_ic2 = 0.0;
 
         self.h2_dc.set_cutoff(H2_DC_HZ, sr);
         self.h2_dc.reset();
@@ -506,9 +491,8 @@ impl TransformerChannel {
             let u = p * inv_p1;
             let u2 = u * u;
             let u4 = u2 * u2;
-            let i_m1 = w0 * p + core.c3 * (u2 * u) + core.c5 * (u4 * u) + core.w1 * exc1 + i_bw;
-            let di_m1_dp =
-                w0 + (3.0 * core.c3 * u2 + 5.0 * core.c5 * u4) * inv_p1 + core.w1 * dexc1;
+            let i_m1 = w0 * p + core.c5 * (u4 * u) + core.w1 * exc1 + i_bw;
+            let di_m1_dp = w0 + 5.0 * core.c5 * u4 * inv_p1 + core.w1 * dexc1;
             let i_m2 = core.w2 * exc2;
             let di_m2_dp = core.w2 * dexc2;
             let r_dyn = r_lin + HYST_1 * dexc1;
@@ -547,26 +531,25 @@ impl TransformerChannel {
         self.phi_h = flush_denormal(phi_h_new);
         self.v_prev = flush_denormal(v);
 
-        // 3. Optional legacy 2.84 kHz SVF lowpass (tick continuously for click-free A/B switching)
-        let v3_s = v - self.res_ic2;
-        let v1_s = self.res_a1 * self.res_ic1 + self.res_a2 * v3_s;
-        let v2_svf = self.res_ic2 + self.res_a2 * self.res_ic1 + self.res_a3 * v3_s;
-        self.res_ic1 = flush_denormal(2.0 * v1_s - self.res_ic1);
-        self.res_ic2 = flush_denormal(2.0 * v2_svf - self.res_ic2);
-        let v_stage = if core.use_svf_lp { v2_svf } else { v };
+        // 3. Internal driver voltage-domain odd nonlinearity (frequency-independent midrange definition)
+        let vc = v.clamp(-0.5, 0.5);
+        let vc2 = vc * vc;
+        let v_stage = v - (core.a_v3 * vc2 - core.a_v5 * vc2 * vc2) * vc;
 
         // 4. Post-transformer output op-amp rail clamp (±0.375 V, dead-flat peaks)
         let vr_post_pos = core.v_rail_post * (1.0 + V_RAIL_POST_ASYM);
         let vr_post_neg = core.v_rail_post * (1.0 - V_RAIL_POST_ASYM);
         let rail_ratio = v_stage.abs() / core.v_rail_post;
-        let v_post = if core.post_rail_eps > 0.0 {
-            hyp_clamp_asym(v_stage, vr_post_pos, vr_post_neg, core.post_rail_eps)
-        } else {
-            soft_clamp_64(v_stage, vr_post_pos, vr_post_neg)
-        };
+        let v_post = hyp_clamp_asym(v_stage, vr_post_pos, vr_post_neg, core.post_rail_eps);
 
-        // 5. Level-compensated post-pad
-        let y_xfmr = (core.out_trim / g_step) * v_post;
+        // 5. Level-compensated post-pad + subtle output-stage cubic warmth (strictly monotonic)
+        let y_raw = (core.out_trim / g_step) * v_post;
+        let y_xfmr = if core.a_y3 > 0.0 {
+            let yl = y_raw / (1.0 + y_raw * y_raw).sqrt();
+            y_raw - core.a_y3 * (yl * yl) * yl
+        } else {
+            y_raw
+        };
 
         // 6. Post-transformer 2nd Harmonics precision rectifier (always tick DC blocker)
         let rect = (y_xfmr * y_xfmr + H2_EPS * H2_EPS).sqrt() - H2_EPS;
@@ -842,26 +825,6 @@ fn hyp_clamp_asym(x: f64, lim_p: f64, lim_n: f64, eps: f64) -> f64 {
     let a = x + lim_n;
     let b = x - lim_p;
     0.5 * ((a * a + e2).sqrt() - (b * b + e2).sqrt() + (lim_p - lim_n))
-}
-
-/// Fast rational asymmetric rail clamp `x / (1 + |x/lim|^64)^(1/64)` (zero `powf` outside knee).
-#[inline]
-fn soft_clamp_64(x: f64, lim_p: f64, lim_n: f64) -> f64 {
-    let (lim, sign) = if x >= 0.0 { (lim_p, 1.0) } else { (lim_n, -1.0) };
-    let r = x.abs() / lim;
-    if r <= 0.72 {
-        return x;
-    }
-    if r >= 1.38 {
-        return sign * lim;
-    }
-    let r2 = r * r;
-    let r4 = r2 * r2;
-    let r8 = r4 * r4;
-    let r16 = r8 * r8;
-    let r32 = r16 * r16;
-    let r64 = r32 * r32;
-    x / (1.0 + r64).powf(1.0 / 64.0)
 }
 
 /// Overflow-safe odd softplus `k * (ln(1 + exp((p - ps)/k)) - ln(1 + exp((-p - ps)/k)))`
