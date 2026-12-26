@@ -1,0 +1,711 @@
+//! Physical Pre-Crossover HPF, Single-Core Composite Steel/Nickel Transformer & 2nd-Harmonic Engine:
+//!   0. Pre-Crossover High-Pass Filter (`16 / 21 / 26 / 31 / 34 / 44 Hz`, `12` or `18 dB/oct`).
+//!   1. Input AC Coupling (`1.45 Hz` 1-pole HPF).
+//!   2. Stepped Pre-Drive Op-Amp with Shunt-Leg AC Capacitor `C_g` & Pre-Rail Clamp (`±V_rail_pre`):
+//!      Models the step-dependent low-frequency pole `f0(step) = f0 + f_slope * G_step` across all
+//!      8 drive steps while keeping capacitor charge bounded under heavy overdrive.
+//!   3. Single Composite Steel/Nickel Transformer Core ODE (single magnetic flux state `Phi`):
+//!      Implicit trapezoidal + Newton-Raphson solver combining Nickel lamination knee (`~0.96 mVs`),
+//!      Steel lamination knee (`~2.09 mVs`), and op-amp driver current-limit collapse (`±I_max`).
+//!   4. Transformer Leakage/Winding Resonance (`2.84 kHz`, `Q ≈ 1.51` 2nd-order TPT SVF).
+//!   5. Post-Transformer Output Op-Amp Rail Ceiling (`±V_rail_post ≈ ±0.375 V`).
+//!   6. Level-Compensated Post-Pad (`out_trim / G_step`).
+//!   7. Post-Transformer 2nd Harmonics (`Off / Low / High`): AC-coupled precision full-wave rectifier
+//!      `sqrt(y^2 + eps^2) - eps` (`-54 dBc` Low / `-46 dBc` High).
+
+use std::f64::consts::{PI, TAU};
+use std::sync::atomic::{AtomicU32, Ordering};
+use truce::prelude::*;
+
+use crate::crossover::{CrossoverFreq, HpfFreq, HpfSlope, Lr4Crossover, MammutHpf, OnePoleHp};
+use crate::oversample::{ChannelOversampler, OversampleMode, PolyphaseTables};
+
+/// Reference calibration level: `0 dBFS = +19.0 dBu`.
+pub const HARDWARE_REF_DBU: f64 = 19.0;
+
+// --- Single-Core Composite Steel/Nickel Circuit Constants ---
+
+// Stage 1: Stepped gain op-amp with shunt-leg AC cap C_g + pre-rail clamp
+const F_G_SLOPE_HZ: f64 = 1.764_379;
+const INV_G0: f64 = 0.311_581;
+const V_RAIL_PRE: f64 = 0.466_635;
+const V_RAIL_PRE_ASYM: f64 = 0.004_461;
+const V_RAIL_PRE_POS: f64 = V_RAIL_PRE * (1.0 + V_RAIL_PRE_ASYM);
+const V_RAIL_PRE_NEG: f64 = V_RAIL_PRE * (1.0 - V_RAIL_PRE_ASYM);
+
+// Stage 2: Single Composite Steel/Nickel Core (1 flux state Phi across all 8 steps)
+const F0_HZ: f64 = 1.423_901;
+const PHI_1: f64 = 0.963_056e-3;
+const W_1: f64 = 27.607_352; // 10^1.441025 rad/s
+const KNEE_1: f64 = 0.006_623e-3;
+const C3_1: f64 = 0.001_968;
+const HYST_1: f64 = 0.000_219;
+const G_EDDY: f64 = 0.004_897;
+
+const PHI_2: f64 = 2.094_086e-3;
+const W_2: f64 = 399.465_322; // 10^2.601479 rad/s
+const KNEE_2: f64 = 0.013_214e-3;
+const I_MAX: f64 = 0.121_163;
+const I_MAX_ASYM: f64 = -0.065_000;
+const I_MAX_POS: f64 = I_MAX * (1.0 + I_MAX_ASYM);
+const I_MAX_NEG: f64 = I_MAX * (1.0 - I_MAX_ASYM);
+const R_LOAD: f64 = 7.722_861;
+const R_S2: f64 = 0.085_116;
+
+// Stage 3: Transformer leakage/winding 2nd-order SVF resonance
+const F_RES_HZ: f64 = 2_840.190;
+const Q_RES: f64 = 1.513_648;
+
+// Stage 4: Post-transformer output op-amp rail clamp (±0.375 V, dead-flat peaks)
+const V_RAIL_POST: f64 = 0.374_910;
+const V_RAIL_POST_ASYM: f64 = 0.000_555;
+const V_RAIL_POST_POS: f64 = V_RAIL_POST * (1.0 + V_RAIL_POST_ASYM);
+const V_RAIL_POST_NEG: f64 = V_RAIL_POST * (1.0 - V_RAIL_POST_ASYM);
+
+/// Passband level calibration trim (`+0.13 dB` saturation-stage weight).
+const OUT_TRIM: f64 = 1.015_136;
+
+/// 8-position stepped pre-drive gains (dB relative to Step 5 = 0 dB).
+pub const STEP_DRIVE_DB: [f64; 8] = [
+    -9.577_237, // Step 1 (Min, +14 dBu headroom)
+    -7.404_592, // Step 2
+    -5.798_968, // Step 3 (+8 dBu blue zone)
+    -3.465_648, // Step 4
+    0.000_000,  // Step 5 (+4 dBu amber zone)
+    2.513_887,  // Step 6
+    4.102_076,  // Step 7 (0 dBu red zone)
+    7.448_961,  // Step 8 (Max)
+];
+
+/// Post-transformer 2nd Harmonics rectifier blend gains (`Low` ≈ -54 dBc, `High` ≈ -46 dBc).
+const H2_B_LOW: f64 = 0.005_482;
+const H2_B_HIGH: f64 = 0.013_239;
+/// Silicon diode turn-on knee smoothing (`-36.5 dBFS`).
+const H2_EPS: f64 = 0.015_042;
+/// Rectifier AC-coupling DC-blocker cutoff (Hz).
+const H2_DC_HZ: f64 = 5.0;
+/// Input stage AC-coupling HPF cutoff (Hz).
+const BASELINE_AC_HZ: f64 = 1.45;
+
+/// Subtle low-band stereo focus cross-bleed (`-55.2 dB` linear gain).
+const LOW_BAND_MONO_BLEED: f64 = 0.001_738;
+
+/// Stepped 8-position Saturation Amount switch (`Min` .. `Max`).
+#[derive(ParamEnum, Debug, Default)]
+pub enum SaturationStep {
+    #[default]
+    #[name = "1 (Min)"]
+    Step1,
+    #[name = "2"]
+    Step2,
+    #[name = "3"]
+    Step3,
+    #[name = "4"]
+    Step4,
+    #[name = "5"]
+    Step5,
+    #[name = "6"]
+    Step6,
+    #[name = "7"]
+    Step7,
+    #[name = "8 (Max)"]
+    Step8,
+}
+
+impl SaturationStep {
+    pub const ALL: [Self; 8] = [
+        Self::Step1,
+        Self::Step2,
+        Self::Step3,
+        Self::Step4,
+        Self::Step5,
+        Self::Step6,
+        Self::Step7,
+        Self::Step8,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Step1 => 0,
+            Self::Step2 => 1,
+            Self::Step3 => 2,
+            Self::Step4 => 3,
+            Self::Step5 => 4,
+            Self::Step6 => 5,
+            Self::Step7 => 6,
+            Self::Step8 => 7,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Step1 => "1 · Min",
+            Self::Step2 => "2",
+            Self::Step3 => "3",
+            Self::Step4 => "4",
+            Self::Step5 => "5",
+            Self::Step6 => "6",
+            Self::Step7 => "7",
+            Self::Step8 => "8 · Max",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn zone_hint(self) -> &'static str {
+        match self {
+            Self::Step1 | Self::Step2 => "+14 dBu",
+            Self::Step3 | Self::Step4 => "+8 dBu",
+            Self::Step5 | Self::Step6 => "+4 dBu",
+            Self::Step7 | Self::Step8 => "0 dBu",
+        }
+    }
+}
+
+/// Stepped 2nd Harmonics silicon rectifier selector (`Off / Low / High`).
+#[derive(ParamEnum, Debug, Default)]
+pub enum SecondHarmonicsMode {
+    #[default]
+    #[name = "Off"]
+    Off,
+    #[name = "Low"]
+    Low,
+    #[name = "High"]
+    High,
+}
+
+impl SecondHarmonicsMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Low, Self::High];
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Low => "LOW",
+            Self::High => "HIGH",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn blend_gain(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Low => H2_B_LOW,
+            Self::High => H2_B_HIGH,
+        }
+    }
+
+    /// Analog insertion gain trim of the 2nd Harmonics rectifier stage (`-0.04 dB` Low, `-0.10 dB` High).
+    #[inline]
+    #[must_use]
+    pub const fn insertion_gain(self) -> f64 {
+        match self {
+            Self::Off => 1.0,
+            Self::Low => 0.995_405,  // -0.04 dB
+            Self::High => 0.988_553, // -0.10 dB
+        }
+    }
+}
+
+/// Wait-free atomic telemetry shared between the audio thread and the egui UI.
+#[derive(Default)]
+pub struct UiTelemetry {
+    /// Peak low-band flux utilization (`|Phi_1| / Phi_1_sat`, `0.0..=2.5`) as f32 bits.
+    flux_peak: AtomicU32,
+    /// Peak output rail drive ratio (`|v_pre_rail| / V_rail_post`, `0.0..=2.0`) as f32 bits.
+    rail_peak: AtomicU32,
+    /// Input peak level (`0.0..=2.0`) as f32 bits.
+    in_peak: AtomicU32,
+    /// Output peak level (`0.0..=2.0`) as f32 bits.
+    out_peak: AtomicU32,
+}
+
+impl UiTelemetry {
+    #[inline]
+    pub fn push_block(&self, flux: f32, rail: f32, in_pk: f32, out_pk: f32) {
+        self.flux_peak.store(flux.to_bits(), Ordering::Relaxed);
+        self.rail_peak.store(rail.to_bits(), Ordering::Relaxed);
+        self.in_peak.store(in_pk.to_bits(), Ordering::Relaxed);
+        self.out_peak.store(out_pk.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn read(&self) -> (f32, f32, f32, f32) {
+        (
+            f32::from_bits(self.flux_peak.load(Ordering::Relaxed)),
+            f32::from_bits(self.rail_peak.load(Ordering::Relaxed)),
+            f32::from_bits(self.in_peak.load(Ordering::Relaxed)),
+            f32::from_bits(self.out_peak.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+/// Per-channel single-core composite Steel/Nickel transformer saturation state
+/// + stepped gain shunt-cap op-amp + leakage resonance + post-transformer 2nd-harmonic rectifier.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TransformerChannel {
+    // Precomputed sample-rate coefficients (updated on `reset`)
+    half_dt: f64,
+    cap_c_c: f64,
+    cap_c_o: f64,
+    res_a1: f64,
+    res_a2: f64,
+    res_a3: f64,
+
+    // Stage 1: Stepped gain op-amp shunt-cap state
+    v_c: f64,
+    v_op_prev: f64,
+    // Stage 2: Unified composite Steel/Nickel core flux & secondary voltage
+    phi: f64,
+    v_prev: f64,
+    // Stage 3: Leakage/winding 2nd-order SVF states
+    res_ic1: f64,
+    res_ic2: f64,
+
+    // Post-transformer 2nd-harmonic rectifier DC-blocking 1-pole HPF
+    h2_dc: OnePoleHp,
+    // Baseline analog AC-coupling 1-pole HPF (`1.45 Hz`)
+    ac_hp: OnePoleHp,
+}
+
+impl TransformerChannel {
+    pub fn reset(&mut self, os_sample_rate: f64) {
+        let sr = os_sample_rate.max(8_000.0);
+        let half_dt = 0.5 / sr;
+        self.half_dt = half_dt;
+
+        // Precompute Stage 1 shunt-cap trapezoidal integrator coefficients
+        let w_slope = TAU * F_G_SLOPE_HZ;
+        let w_z = w_slope * INV_G0;
+        let inv_dc = 1.0 / (1.0 + half_dt * w_z);
+        self.cap_c_c = (1.0 - half_dt * w_z) * inv_dc;
+        self.cap_c_o = (half_dt * w_slope) * inv_dc;
+
+        // Precompute Stage 3 leakage/winding 2nd-order SVF LP coefficients
+        let f_res = F_RES_HZ.min(0.45 * sr);
+        let g_svf = (PI * f_res / sr).tan();
+        let k_svf = 1.0 / Q_RES;
+        let a1 = 1.0 / (1.0 + g_svf * (g_svf + k_svf));
+        self.res_a1 = a1;
+        self.res_a2 = g_svf * a1;
+        self.res_a3 = g_svf * self.res_a2;
+
+        self.v_c = 0.0;
+        self.v_op_prev = 0.0;
+        self.phi = 0.0;
+        self.v_prev = 0.0;
+        self.res_ic1 = 0.0;
+        self.res_ic2 = 0.0;
+
+        self.h2_dc.set_cutoff(H2_DC_HZ, sr);
+        self.h2_dc.reset();
+        self.ac_hp.set_cutoff(BASELINE_AC_HZ, sr);
+        self.ac_hp.reset();
+    }
+
+    /// Processes a single oversampled low-band sample through the composite Steel/Nickel
+    /// transformer ODE + post-rectifier 2nd harmonics. Returns `(y_out, flux_ratio, rail_ratio)`.
+    #[inline]
+    pub fn process_sample(
+        &mut self,
+        x_lp: f64,
+        g_step: f64,
+        h2_mode: SecondHarmonicsMode,
+    ) -> (f64, f64, f64) {
+        let half_dt = self.half_dt;
+
+        // 0. Baseline unit AC coupling (keeps sub-1.5 Hz DC out of transformer flux integrator)
+        let x_ac = self.ac_hp.process(x_lp);
+
+        // 1. Stepped gain op-amp with shunt-leg AC capacitor C_g + pre-rail clamp
+        let fb_gain = (g_step - INV_G0).max(0.0);
+        let base_c = self.cap_c_c * self.v_c + self.cap_c_o * self.v_op_prev;
+        let gx = g_step * x_ac;
+        let mut v_op = soft_clamp_48(
+            (gx - fb_gain * base_c) / (1.0 + fb_gain * self.cap_c_o),
+            V_RAIL_PRE_POS,
+            V_RAIL_PRE_NEG,
+        );
+        let mut v_c = base_c + self.cap_c_o * v_op;
+        v_op = soft_clamp_48(gx - fb_gain * v_c, V_RAIL_PRE_POS, V_RAIL_PRE_NEG);
+        v_c = base_c + self.cap_c_o * v_op;
+        self.v_c = flush_denormal(v_c);
+        self.v_op_prev = flush_denormal(v_op);
+
+        // 2. Single Composite Steel/Nickel Core ODE (implicit trapezoidal + Newton-Raphson)
+        let w0 = TAU * F0_HZ;
+        let inv_p1 = 1.0 / PHI_1;
+        let r_lin = 1.0 + G_EDDY;
+        let base = self.phi + half_dt * self.v_prev;
+        let mut v = self.v_prev;
+        for _ in 0..7 {
+            let p = base + half_dt * v;
+            let (exc1, dexc1) = softplus_odd_and_deriv(p, PHI_1, KNEE_1);
+            let (exc2, dexc2) = softplus_odd_and_deriv(p, PHI_2, KNEE_2);
+            let u = p * inv_p1;
+            let u2 = u * u;
+            let i_m1 = w0 * p + C3_1 * (u2 * u) + W_1 * exc1;
+            let di_m1 = w0 + 3.0 * C3_1 * inv_p1 * u2 + W_1 * dexc1;
+            let i_m2 = W_2 * exc2;
+            let di_m2 = W_2 * dexc2;
+            let r_dyn = r_lin + HYST_1 * dexc1;
+
+            let v_v = (v_op - i_m1 - R_S2 * i_m2) / r_dyn;
+            let i_tot = i_m1 + i_m2;
+            let di_tot = di_m1 + di_m2;
+            let v_hi = R_LOAD * (I_MAX_POS - i_tot);
+            let v_lo = R_LOAD * (-I_MAX_NEG - i_tot);
+
+            let (f, df) = if v_v > v_hi {
+                (v - v_hi, 1.0 + half_dt * R_LOAD * di_tot)
+            } else if v_v < v_lo {
+                (v - v_lo, 1.0 + half_dt * R_LOAD * di_tot)
+            } else {
+                (
+                    r_dyn * v + i_m1 + R_S2 * i_m2 - v_op,
+                    r_dyn + half_dt * (di_m1 + R_S2 * di_m2),
+                )
+            };
+            let step = f / df;
+            v -= step;
+            if step.abs() < 1e-11 {
+                break;
+            }
+        }
+        let phi_new = base + half_dt * v;
+        self.phi = flush_denormal(phi_new);
+        self.v_prev = flush_denormal(v);
+
+        // 3. Transformer leakage/winding resonance (2nd-order TPT SVF LP)
+        let v3_s = v - self.res_ic2;
+        let v1_s = self.res_a1 * self.res_ic1 + self.res_a2 * v3_s;
+        let v2_s = self.res_ic2 + self.res_a2 * self.res_ic1 + self.res_a3 * v3_s;
+        self.res_ic1 = flush_denormal(2.0 * v1_s - self.res_ic1);
+        self.res_ic2 = flush_denormal(2.0 * v2_s - self.res_ic2);
+
+        // 4. Post-transformer output op-amp rail clamp (±0.375 V, dead-flat peaks)
+        let rail_ratio = v2_s.abs() / V_RAIL_POST;
+        let v_post = soft_clamp_64(v2_s, V_RAIL_POST_POS, V_RAIL_POST_NEG);
+
+        // 5. Level-compensated post-pad
+        let y_xfmr = (OUT_TRIM / g_step) * v_post;
+
+        // 6. Post-transformer 2nd Harmonics precision rectifier (always tick DC blocker)
+        let rect = (y_xfmr * y_xfmr + H2_EPS * H2_EPS).sqrt() - H2_EPS;
+        let rect_ac = self.h2_dc.process(rect);
+        let h2_blend = h2_mode.blend_gain();
+        let y_out = if h2_blend > 0.0 {
+            (y_xfmr + h2_blend * rect_ac) * h2_mode.insertion_gain()
+        } else {
+            y_xfmr
+        };
+
+        (y_out, (self.phi / PHI_1).abs(), rail_ratio)
+    }
+}
+
+/// Complete zero-allocation stereo DSP engine for Little Weighter.
+pub struct WeighterDsp {
+    pub sample_rate: f64,
+    pub last_oversample: OversampleMode,
+    hpf: [MammutHpf; 2],
+    xover: [Lr4Crossover; 2],
+    xfmr: [TransformerChannel; 2],
+    oversampler: [ChannelOversampler; 2],
+    tables: PolyphaseTables,
+}
+
+impl Default for WeighterDsp {
+    fn default() -> Self {
+        let mut dsp = Self {
+            sample_rate: 48_000.0,
+            last_oversample: OversampleMode::X4,
+            hpf: [MammutHpf::default(); 2],
+            xover: [Lr4Crossover::default(); 2],
+            xfmr: [TransformerChannel::default(); 2],
+            oversampler: [ChannelOversampler::default(); 2],
+            tables: PolyphaseTables::new(),
+        };
+        dsp.reset_for_rate(48_000.0, OversampleMode::X4);
+        dsp
+    }
+}
+
+impl WeighterDsp {
+    pub fn reset_for_rate(&mut self, sample_rate: f64, oversample: OversampleMode) {
+        self.sample_rate = sample_rate.max(8_000.0);
+        self.last_oversample = oversample;
+        let os_sr = self.sample_rate * (oversample.factor() as f64);
+        for ch in 0..2 {
+            self.hpf[ch].reset();
+            self.xover[ch].reset();
+            self.xfmr[ch].reset(os_sr);
+            self.oversampler[ch].reset();
+        }
+    }
+
+    /// Processes a single stereo frame `(in_l, in_r)` and returns `(out_l, out_r, flux_pk, rail_pk)`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn process_frame(
+        &mut self,
+        in_l: f32,
+        in_r: f32,
+        hpf_on: bool,
+        hpf_freq: HpfFreq,
+        hpf_slope: HpfSlope,
+        sat_on: bool,
+        step: SaturationStep,
+        h2_mode: SecondHarmonicsMode,
+        xover_freq: CrossoverFreq,
+        listen: bool,
+        input_trim_db: f32,
+        output_trim_db: f32,
+        mix: f32,
+        oversample: OversampleMode,
+    ) -> (f32, f32, f32, f32) {
+        if oversample != self.last_oversample {
+            self.reset_for_rate(self.sample_rate, oversample);
+        }
+
+        // 0. Pre-crossover High-Pass Filter
+        self.hpf[0].configure(hpf_freq, hpf_slope, 0, self.sample_rate);
+        self.hpf[1].configure(hpf_freq, hpf_slope, 1, self.sample_rate);
+
+        // 1. Analog LR4 crossover with LP/HP corner & Q tolerances
+        //    (+0.6% HP L, +0.5% HP R -> subtle -0.07 dB dip at ~1.6-2.0x crossover).
+        let (fc_l, fc_r) = xover_freq.calibrated_hz_lr();
+        self.xover[0].set_params_analog(
+            fc_l,
+            fc_l * 1.006_0,
+            0.711_1,
+            0.703_6,
+            self.sample_rate,
+        );
+        self.xover[1].set_params_analog(
+            fc_r,
+            fc_r * 1.005_0,
+            0.707_5,
+            0.706_8,
+            self.sample_rate,
+        );
+
+        let in_gain = db_to_lin(f64::from(input_trim_db));
+        let out_gain = db_to_lin(f64::from(output_trim_db));
+        let xl_in = f64::from(in_l) * in_gain;
+        let xr_in = f64::from(in_r) * in_gain;
+
+        // Tick HPF continuously to prevent state jumps on toggle; apply when engaged
+        let xl_hp = self.hpf[0].process(xl_in, hpf_slope);
+        let xr_hp = self.hpf[1].process(xr_in, hpf_slope);
+        let xl = if hpf_on { xl_hp } else { xl_in };
+        let xr = if hpf_on { xr_hp } else { xr_in };
+
+        let (lp_l_raw, hp_l) = self.xover[0].split(xl);
+        let (lp_r_raw, hp_r) = self.xover[1].split(xr);
+
+        // Subtle `-55.2 dB` low-band stereo focus bleed
+        let lp_l = lp_l_raw + LOW_BAND_MONO_BLEED * lp_r_raw;
+        let lp_r = lp_r_raw + LOW_BAND_MONO_BLEED * lp_l_raw;
+
+        let g_step = db_to_lin(STEP_DRIVE_DB[step.index()]);
+
+        let (sat_l, sat_r, dry_lp_l, dry_lp_r, high_l, high_r, flux_pk, rail_pk) = match oversample {
+            OversampleMode::Off => {
+                let (yl, fl, rl) = if sat_on {
+                    self.xfmr[0].process_sample(lp_l, g_step, h2_mode)
+                } else {
+                    (lp_l, 0.0, 0.0)
+                };
+                let (yr, fr, rr) = if sat_on {
+                    self.xfmr[1].process_sample(lp_r, g_step, h2_mode)
+                } else {
+                    (lp_r, 0.0, 0.0)
+                };
+                (yl, yr, lp_l, lp_r, hp_l, hp_r, fl.max(fr), rl.max(rr))
+            }
+            OversampleMode::X2 => {
+                let (dl, hl) = self.oversampler[0].delay_pair(lp_l, hp_l);
+                let (dr, hr) = self.oversampler[1].delay_pair(lp_r, hp_r);
+                let (yl, fl, rl) = Self::process_channel_os::<2>(
+                    &mut self.oversampler[0],
+                    &mut self.xfmr[0],
+                    lp_l,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    &self.tables.x2,
+                );
+                let (yr, fr, rr) = Self::process_channel_os::<2>(
+                    &mut self.oversampler[1],
+                    &mut self.xfmr[1],
+                    lp_r,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    &self.tables.x2,
+                );
+                (yl, yr, dl, dr, hl, hr, fl.max(fr), rl.max(rr))
+            }
+            OversampleMode::X4 => {
+                let (dl, hl) = self.oversampler[0].delay_pair(lp_l, hp_l);
+                let (dr, hr) = self.oversampler[1].delay_pair(lp_r, hp_r);
+                let (yl, fl, rl) = Self::process_channel_os::<4>(
+                    &mut self.oversampler[0],
+                    &mut self.xfmr[0],
+                    lp_l,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    &self.tables.x4,
+                );
+                let (yr, fr, rr) = Self::process_channel_os::<4>(
+                    &mut self.oversampler[1],
+                    &mut self.xfmr[1],
+                    lp_r,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    &self.tables.x4,
+                );
+                (yl, yr, dl, dr, hl, hr, fl.max(fr), rl.max(rr))
+            }
+        };
+
+        // Reunite low band (+ generated harmonics unfiltered) with phase-aligned high band
+        let wet_l = if listen { sat_l } else { sat_l + high_l };
+        let wet_r = if listen { sat_r } else { sat_r + high_r };
+
+        // Phase-aligned dry path for Mix knob (sum of latency-aligned clean low + high)
+        let m = f64::from(mix.clamp(0.0, 1.0));
+        let (out_l, out_r) = if (m - 1.0).abs() < 1e-6 || listen {
+            (wet_l * out_gain, wet_r * out_gain)
+        } else {
+            let dry_l = dry_lp_l + high_l;
+            let dry_r = dry_lp_r + high_r;
+            (
+                (dry_l * (1.0 - m) + wet_l * m) * out_gain,
+                (dry_r * (1.0 - m) + wet_r * m) * out_gain,
+            )
+        };
+
+        (out_l as f32, out_r as f32, flux_pk as f32, rail_pk as f32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn process_channel_os<const R: usize>(
+        oversampler: &mut ChannelOversampler,
+        xfmr: &mut TransformerChannel,
+        lp_in: f64,
+        sat_on: bool,
+        g_step: f64,
+        h2_mode: SecondHarmonicsMode,
+        branches: &[[f64; 8]; R],
+    ) -> (f64, f64, f64) {
+        let mut sub = [0.0_f64; R];
+        oversampler.upsample(lp_in, branches, &mut sub);
+        let mut fl_max = 0.0_f64;
+        let mut rl_max = 0.0_f64;
+        if sat_on {
+            for s in &mut sub {
+                let (y, fl, rl) = xfmr.process_sample(*s, g_step, h2_mode);
+                *s = y;
+                if fl > fl_max {
+                    fl_max = fl;
+                }
+                if rl > rl_max {
+                    rl_max = rl;
+                }
+            }
+        }
+        let y = oversampler.downsample(&sub, branches);
+        (y, fl_max, rl_max)
+    }
+}
+
+#[inline]
+fn flush_denormal(x: f64) -> f64 {
+    if x.abs() < 1e-30 { 0.0 } else { x }
+}
+
+/// Fast rational asymmetric rail clamp `x / (1 + |x/lim|^48)^(1/48)` (zero `powf` outside knee).
+#[inline]
+fn soft_clamp_48(x: f64, lim_p: f64, lim_n: f64) -> f64 {
+    let (lim, sign) = if x >= 0.0 { (lim_p, 1.0) } else { (lim_n, -1.0) };
+    let r = x.abs() / lim;
+    if r <= 0.65 {
+        return x;
+    }
+    if r >= 1.55 {
+        return sign * lim;
+    }
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let r16 = r8 * r8;
+    let r48 = r16 * r16 * r16;
+    x / (1.0 + r48).powf(1.0 / 48.0)
+}
+
+/// Fast rational asymmetric rail clamp `x / (1 + |x/lim|^64)^(1/64)` (zero `powf` outside knee).
+#[inline]
+fn soft_clamp_64(x: f64, lim_p: f64, lim_n: f64) -> f64 {
+    let (lim, sign) = if x >= 0.0 { (lim_p, 1.0) } else { (lim_n, -1.0) };
+    let r = x.abs() / lim;
+    if r <= 0.72 {
+        return x;
+    }
+    if r >= 1.38 {
+        return sign * lim;
+    }
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let r16 = r8 * r8;
+    let r32 = r16 * r16;
+    let r64 = r32 * r32;
+    x / (1.0 + r64).powf(1.0 / 64.0)
+}
+
+/// Overflow-safe odd softplus `k * (ln(1 + exp((p - ps)/k)) - ln(1 + exp((-p - ps)/k)))`
+/// and its derivative `sigmoid((p - ps)/k) + sigmoid((-p - ps)/k)`.
+#[inline]
+fn softplus_odd_and_deriv(p: f64, ps: f64, k: f64) -> (f64, f64) {
+    let inv_k = 1.0 / k;
+    let z1 = (p - ps) * inv_k;
+    let z2 = (-p - ps) * inv_k;
+
+    let (sp1, sig1) = if z1 > 30.0 {
+        (z1, 1.0)
+    } else if z1 < -30.0 {
+        (0.0, 0.0)
+    } else {
+        let e1 = z1.exp();
+        (e1.ln_1p(), e1 / (1.0 + e1))
+    };
+
+    let (sp2, sig2) = if z2 > 30.0 {
+        (z2, 1.0)
+    } else if z2 < -30.0 {
+        (0.0, 0.0)
+    } else {
+        let e2 = z2.exp();
+        (e2.ln_1p(), e2 / (1.0 + e2))
+    };
+
+    (k * (sp1 - sp2), sig1 + sig2)
+}
+
+#[inline]
+#[must_use]
+pub fn db_to_lin(db: f64) -> f64 {
+    10.0_f64.powf(db / 20.0)
+}

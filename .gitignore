@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+*.vst3
+*.clap
+
+# Python & Numba caches
+__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+
+# Local scratch & audio files
+*.wav
+*.raw
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

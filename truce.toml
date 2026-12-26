@@ -1,0 +1,15 @@
+[vendor]
+name = "LittleWeighter"
+id = "com.twooding.littleweighter"
+url = "https://github.com/TWooding/LittleWeighter"
+au_manufacturer = "LAud"
+
+[[plugin]]
+name = "Little Weighter"
+bundle_id = "little-weighter"
+crate = "little-weighter"
+category = "effect"
+midi_input = false
+fourcc = "LtWt"
+au_tag = "Distortion"
+vst3_subcategory = "Fx|Distortion"
