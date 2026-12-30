@@ -660,4 +660,140 @@ mod tests {
             "Auto Gain should match input RMS within ±0.35 dB under +10 dB drive + Step 7 clip, got {agc_err_db:+.2} dB"
         );
     }
+
+    #[test]
+    fn input_trim_scales_drive_and_stays_aligned_with_auto_gain_and_listen() {
+        let sr = 48_000.0;
+        let amp = 0.1_f64;
+
+        // 1. AUTO GAIN OFF: IN TRIM = +6 dB scales output and flux drive by exact +6 dB in linear region
+        let mut dsp_0 = WeighterDsp::default();
+        let mut dsp_6 = WeighterDsp::default();
+        dsp_0.reset_for_rate(sr, OversampleMode::X4);
+        dsp_6.reset_for_rate(sr, OversampleMode::X4);
+        let mut sq0 = 0.0_f64;
+        let mut sq6 = 0.0_f64;
+        let mut fl0 = 0.0_f32;
+        let mut fl6 = 0.0_f32;
+        for i in 0..24_000 {
+            let x = (amp * (TAU * 80.0 * (i as f64) / sr).sin()) as f32;
+            let (y0, _, f0, _) = dsp_0.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, false, OversampleMode::X4,
+            );
+            let (y6, _, f6, _) = dsp_6.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, false, 6.0, 0.0, 1.0, false, OversampleMode::X4,
+            );
+            if i >= 12_000 {
+                sq0 += f64::from(y0) * f64::from(y0);
+                sq6 += f64::from(y6) * f64::from(y6);
+                fl0 = fl0.max(f0);
+                fl6 = fl6.max(f6);
+            }
+        }
+        let gain_db = 10.0 * (sq6 / sq0).log10();
+        let flux_db = 20.0 * f64::from(fl6 / fl0).log10();
+        assert!((gain_db - 6.0).abs() < 0.05, "IN TRIM +6 dB should boost output +6 dB, got {gain_db:+.3} dB");
+        assert!((flux_db - 6.0).abs() < 0.05, "IN TRIM +6 dB should boost core flux +6 dB, got {flux_db:+.3} dB");
+
+        // 2. AUTO GAIN ON + LISTEN ON: IN TRIM = +12 dB must NOT cause a +12 dB jump when Listen is engaged
+        let mut dsp_ls = WeighterDsp::default();
+        dsp_ls.reset_for_rate(sr, OversampleMode::X4);
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        for i in 0..48_000 {
+            let x = (0.05 * (TAU * 80.0 * (i as f64) / sr).sin()) as f32;
+            let (yl, _, _, _) = dsp_ls.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, true, 12.0, 0.0, 1.0, true, OversampleMode::X4,
+            );
+            if i >= 36_000 {
+                in_sq += f64::from(x) * f64::from(x);
+                out_sq += f64::from(yl) * f64::from(yl);
+            }
+        }
+        let ls_db = 10.0 * (out_sq / in_sq).log10();
+        assert!(
+            (-1.0..=0.5).contains(&ls_db),
+            "AUTO GAIN + LISTEN with IN TRIM +12 dB must keep low band near unity (not +12 dB), got {ls_db:+.2} dB"
+        );
+
+        // 3. AUTO GAIN ON + rapid IN TRIM ramp at 4x OS (through active HPF + LR4 crossover):
+        //    latency-aligned feedforward cancels IN TRIM sample-accurately without 7-sample overshoot
+        let mut dsp_ref = WeighterDsp::default();
+        let mut dsp_ramp = WeighterDsp::default();
+        dsp_ref.reset_for_rate(sr, OversampleMode::X4);
+        dsp_ramp.reset_for_rate(sr, OversampleMode::X4);
+        let mut max_err_db = 0.0_f64;
+        for i in 0..24_000 {
+            let trim_db = if i < 16_000 {
+                0.0_f32
+            } else if i < 16_480 {
+                18.0_f32 * ((i - 16_000) as f32 / 480.0)
+            } else {
+                18.0_f32
+            };
+            // 10 kHz sine sits deep in the linear HP passband (near-zero filter group delay),
+            // isolating the exact 7-sample oversampler delay alignment of `-IN TRIM` feedforward.
+            let x = (0.1 * (TAU * 10_000.0 * (i as f64) / sr).sin()) as f32;
+            let (y_ref, _, _, _) = dsp_ref.process_frame(
+                x, x, true, HpfFreq::Hz16, HpfSlope::Db12,
+                false, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, true, OversampleMode::X4,
+            );
+            let (yl, _, _, _) = dsp_ramp.process_frame(
+                x, x, true, HpfFreq::Hz16, HpfSlope::Db12,
+                false, CoreModel::ModelB, SaturationStep::Step1, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, false, trim_db, 0.0, 1.0, true, OversampleMode::X4,
+            );
+            if (16_000..16_520).contains(&i) && y_ref.abs() > 0.08 {
+                let err_db = (20.0 * (f64::from(yl) / f64::from(y_ref)).abs().log10()).abs();
+                if err_db > max_err_db {
+                    max_err_db = err_db;
+                }
+            }
+        }
+        assert!(
+            max_err_db < 0.05,
+            "Latency-aligned -IN TRIM feedforward should cancel rapid +18 dB ramp cleanly, max error {max_err_db:.4} dB"
+        );
+    }
+
+    #[test]
+    fn core_b_matches_hardware_stereo_openness_at_273_to_288hz() {
+        let sr = 48_000.0;
+        let n = 48_000;
+        let amp = 0.15_f64;
+
+        // 280 Hz mono sine through 200 Hz active crossover on Core B must reproduce hardware's
+        // wider R/L stereo Side/Mid ratio (~-40.8 dB vs Core A's narrower -43.6 dB) while keeping
+        // L fullband dip near -0.06 dB and R near 0.00 dB.
+        let mut dsp_b = WeighterDsp::default();
+        dsp_b.reset_for_rate(sr, OversampleMode::Off);
+        let mut mid_sq = 0.0_f64;
+        let mut side_sq = 0.0_f64;
+        for i in 0..n {
+            let x = (amp * (TAU * 280.0 * (i as f64) / sr).sin()) as f32;
+            let (yl, yr, _, _) = dsp_b.process_frame(
+                x, x, false, HpfFreq::Hz26, HpfSlope::Db18,
+                true, CoreModel::ModelB, SaturationStep::Step5, SecondHarmonicsMode::Off,
+                CrossoverFreq::Hz200, false, 0.0, 0.0, 1.0, false, OversampleMode::Off,
+            );
+            if i >= 24_000 {
+                let m = 0.5 * (f64::from(yl) + f64::from(yr));
+                let s = 0.5 * (f64::from(yr) - f64::from(yl));
+                mid_sq += m * m;
+                side_sq += s * s;
+            }
+        }
+        let sm_db = 10.0 * (side_sq / mid_sq).log10();
+        assert!(
+            (-42.0..=-39.0).contains(&sm_db),
+            "Core B 280 Hz Side/Mid stereo openness expected near -40.8 dB (hardware -40.4 dB), got {sm_db:.2} dB"
+        );
+    }
 }
