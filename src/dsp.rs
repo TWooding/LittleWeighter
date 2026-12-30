@@ -142,7 +142,8 @@ const CORE_A_RIGHT: CoreParams = CoreParams {
     out_trim: 1.011_000,
 };
 
-/// Model B (Left): Hybrid blend of Model A clarity/accuracy and voltage-domain driver thickness.
+/// Model B (Left): Open-mid stereo core with clean post-pad cubic warmth (zero expanding `v^5`
+/// cancellation in the `273–288 Hz` band) and refined L/R crossover stereo width.
 const CORE_B_LEFT: CoreParams = CoreParams {
     f_g_slope_hz: 1.424_704,
     v_rail_pre: 0.469_938,
@@ -157,15 +158,15 @@ const CORE_B_LEFT: CoreParams = CoreParams {
     phi2: 1.723_991e-3,
     w2: 382.595_689,
     i_max: 0.261_688,
-    a_v3: 0.002_505,
-    a_v5: 0.026_950,
-    a_y3: 0.001_210,
-    v_rail_post: 0.374_925,
-    post_rail_eps: 0.000_820,
+    a_v3: 0.0,
+    a_v5: 0.0,
+    a_y3: 0.002_800,
+    v_rail_post: 0.374_910,
+    post_rail_eps: 0.000_750,
     out_trim: 1.013_300,
 };
 
-/// Model B (Right): Hybrid analog stereo tolerance pair.
+/// Model B (Right): Open-mid analog stereo tolerance pair.
 const CORE_B_RIGHT: CoreParams = CoreParams {
     f_g_slope_hz: 1.395_061,
     v_rail_pre: 0.467_233,
@@ -180,11 +181,11 @@ const CORE_B_RIGHT: CoreParams = CoreParams {
     phi2: 1.650_000e-3,
     w2: 398.082_458,
     i_max: 0.240_778,
-    a_v3: 0.002_307,
-    a_v5: 0.023_287,
-    a_y3: 0.001_289,
-    v_rail_post: 0.373_925,
-    post_rail_eps: 0.000_720,
+    a_v3: 0.0,
+    a_v5: 0.0,
+    a_y3: 0.002_750,
+    v_rail_post: 0.374_348,
+    post_rail_eps: 0.000_680,
     out_trim: 1.011_000,
 };
 
@@ -735,23 +736,47 @@ impl WeighterDsp {
         self.hpf[0].configure(hpf_freq, hpf_slope, 0, self.sample_rate);
         self.hpf[1].configure(hpf_freq, hpf_slope, 1, self.sample_rate);
 
-        // 1. Analog LR4 crossover with LP/HP corner & Q tolerances
-        //    (produces exact ~-0.07 dB clarity dip at ~1.65x crossover: ~205 Hz on 125 Hz, ~320 Hz on 200 Hz).
-        let (fc_l, fc_r) = xover_freq.calibrated_hz_lr();
-        self.xover[0].set_params_analog(
-            fc_l,
-            fc_l * 0.997_83,
-            0.710_81,
-            0.702_19,
-            self.sample_rate,
-        );
-        self.xover[1].set_params_analog(
-            fc_r,
-            fc_r * 0.999_19,
-            0.706_37,
-            0.706_77,
-            self.sample_rate,
-        );
+        // 1. Analog LR4 crossover with per-model LP/HP corner & Q tolerances.
+        //    Core B uses the exact +0.86% hardware L/R corner spread and matched LP/HP phase
+        //    tolerances so the 273–288 Hz upper-bass / lower-mid region stays open and stereo-wide.
+        let (lp_trim_l, lp_trim_r) = match core_model {
+            CoreModel::ModelA => {
+                let (fc_l, fc_r) = xover_freq.calibrated_hz_lr();
+                self.xover[0].set_params_analog(
+                    fc_l,
+                    fc_l * 0.997_83,
+                    0.710_81,
+                    0.702_19,
+                    self.sample_rate,
+                );
+                self.xover[1].set_params_analog(
+                    fc_r,
+                    fc_r * 0.999_19,
+                    0.706_37,
+                    0.706_77,
+                    self.sample_rate,
+                );
+                (0.996_31, 0.996_40)
+            }
+            CoreModel::ModelB => {
+                let (fc_l, fc_r) = xover_freq.calibrated_hz_lr_core_b();
+                self.xover[0].set_params_analog(
+                    fc_l,
+                    fc_l * 1.003_23,
+                    0.709_70,
+                    0.704_11,
+                    self.sample_rate,
+                );
+                self.xover[1].set_params_analog(
+                    fc_r,
+                    fc_r * 1.002_64,
+                    0.706_69,
+                    0.708_31,
+                    self.sample_rate,
+                );
+                (0.997_50, 0.996_67)
+            }
+        };
 
         let in_gain = db_to_lin(f64::from(input_trim_db));
         let out_gain = db_to_lin(f64::from(output_trim_db));
@@ -769,9 +794,9 @@ impl WeighterDsp {
         let (lp_l_raw, hp_l) = self.xover[0].split(xl);
         let (lp_r_raw, hp_r) = self.xover[1].split(xr);
 
-        // Subtle `-55.2 dB` low-band stereo focus bleed + `-0.032 dB` analog low-band insertion trim
-        let lp_l = (lp_l_raw + LOW_BAND_MONO_BLEED * lp_r_raw) * 0.996_31;
-        let lp_r = (lp_r_raw + LOW_BAND_MONO_BLEED * lp_l_raw) * 0.996_40;
+        // Subtle `-55.2 dB` low-band stereo focus bleed + analog low-band insertion trim
+        let lp_l = (lp_l_raw + LOW_BAND_MONO_BLEED * lp_r_raw) * lp_trim_l;
+        let lp_r = (lp_r_raw + LOW_BAND_MONO_BLEED * lp_l_raw) * lp_trim_r;
 
         let g_step = db_to_lin(STEP_DRIVE_DB[step.index()]);
         let core_l = core_model.core_for_channel(0);

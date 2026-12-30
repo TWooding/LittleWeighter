@@ -36,7 +36,7 @@ impl CrossoverFreq {
         }
     }
 
-    /// Calibrated analog corner frequencies `(fc_left, fc_right)` in Hz.
+    /// Calibrated analog corner frequencies `(fc_left, fc_right)` in Hz for Core A.
     #[inline]
     #[must_use]
     pub const fn calibrated_hz_lr(self) -> (f64, f64) {
@@ -45,6 +45,19 @@ impl CrossoverFreq {
             Self::Hz100 => (101.10, 101.62),
             Self::Hz125 => (122.68, 123.33),
             Self::Hz200 => (200.39, 201.43),
+        }
+    }
+
+    /// Refined analog L/R corner frequencies `(fc_left, fc_right)` in Hz for Core B
+    /// (`+0.86%` R/L spread restoring open stereo width and upper-bass clarity in `273–288 Hz`).
+    #[inline]
+    #[must_use]
+    pub const fn calibrated_hz_lr_core_b(self) -> (f64, f64) {
+        match self {
+            Self::Hz85 => (85.435, 86.188),
+            Self::Hz100 => (100.801, 101.652),
+            Self::Hz125 => (122.339, 123.358),
+            Self::Hz200 => (199.794, 201.544),
         }
     }
 
@@ -308,6 +321,8 @@ pub struct Lr4Crossover {
     hp2: SvfBiquad,
     fc_lp_hz: f64,
     fc_hp_hz: f64,
+    q_lp: f64,
+    q_hp: f64,
     sample_rate: f64,
 }
 
@@ -325,10 +340,14 @@ impl Lr4Crossover {
     ) {
         if (self.fc_lp_hz - fc_lp_hz).abs() > 1e-6
             || (self.fc_hp_hz - fc_hp_hz).abs() > 1e-6
+            || (self.q_lp - q_lp).abs() > 1e-6
+            || (self.q_hp - q_hp).abs() > 1e-6
             || (self.sample_rate - sample_rate).abs() > 1e-6
         {
             self.fc_lp_hz = fc_lp_hz;
             self.fc_hp_hz = fc_hp_hz;
+            self.q_lp = q_lp;
+            self.q_hp = q_hp;
             self.sample_rate = sample_rate;
             self.lp1.set_with_q(fc_lp_hz, q_lp, sample_rate);
             self.lp2.set_with_q(fc_lp_hz, q_lp, sample_rate);
