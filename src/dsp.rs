@@ -580,7 +580,8 @@ struct AutoGainTracker {
     p_wet: f64,
     gate_env: f64,
     res_gain: f64,
-    active_blend: f64,
+    ff_blend: f64,
+    rms_blend: f64,
 }
 
 impl Default for AutoGainTracker {
@@ -594,7 +595,8 @@ impl Default for AutoGainTracker {
             p_wet: 0.0,
             gate_env: 0.0,
             res_gain: 1.0,
-            active_blend: 0.0,
+            ff_blend: 0.0,
+            rms_blend: 0.0,
         };
         t.reset(48_000.0);
         t
@@ -612,10 +614,15 @@ impl AutoGainTracker {
         self.p_wet = 0.0;
         self.gate_env = 0.0;
         self.res_gain = 1.0;
-        self.active_blend = 0.0;
+        self.ff_blend = 0.0;
+        self.rms_blend = 0.0;
     }
 
     /// Updates RMS trackers and returns `(ff_gain, total_wet_gain)` to apply to dry/wet paths.
+    ///
+    /// When `enabled` is true and `listen` is active, the `-IN TRIM` feedforward cancellation stays
+    /// engaged so soloing the low band never jumps by `IN TRIM`, while the RMS residual follower
+    /// pauses/bypasses so it does not boost the band-limited low band up to fullband RMS.
     #[inline]
     fn process(
         &mut self,
@@ -634,8 +641,8 @@ impl AutoGainTracker {
         // Fast gate envelope (`-50 dBFS` = `1e-5` power) prevents pumping during silence/tails
         self.gate_env = flush_denormal(self.gate_env + self.alpha_gate * (p_in_inst - self.gate_env));
 
-        let engage = enabled && !listen;
-        if engage && self.gate_env > 1e-5 {
+        let engage_rms = enabled && !listen;
+        if engage_rms && self.gate_env > 1e-5 {
             if self.p_in < 1e-8 && self.p_wet < 1e-8 {
                 self.p_in = p_in_inst;
                 self.p_wet = p_wet_inst.max(1e-12);
@@ -653,12 +660,14 @@ impl AutoGainTracker {
             self.res_gain += self.alpha_toggle * (1.0 - self.res_gain);
         }
 
-        let target_blend = if engage { 1.0 } else { 0.0 };
-        self.active_blend += self.alpha_toggle * (target_blend - self.active_blend);
+        let target_ff = if enabled { 1.0 } else { 0.0 };
+        let target_rms = if engage_rms { 1.0 } else { 0.0 };
+        self.ff_blend += self.alpha_toggle * (target_ff - self.ff_blend);
+        self.rms_blend += self.alpha_toggle * (target_rms - self.rms_blend);
 
-        let b = self.active_blend;
-        let applied_ff = 1.0 + b * (ff_gain - 1.0);
-        let applied_wet = 1.0 + b * (ff_gain * self.res_gain - 1.0);
+        let applied_ff = 1.0 + self.ff_blend * (ff_gain - 1.0);
+        let applied_res = 1.0 + self.rms_blend * (self.res_gain - 1.0);
+        let applied_wet = applied_ff * applied_res;
         (applied_ff, applied_wet)
     }
 }
@@ -802,89 +811,104 @@ impl WeighterDsp {
         let core_l = core_model.core_for_channel(0);
         let core_r = core_model.core_for_channel(1);
 
-        let (sat_l, sat_r, dry_lp_l, dry_lp_r, high_l, high_r, al_raw_l, al_raw_r, flux_pk, rail_pk) =
-            match oversample {
-                OversampleMode::Off => {
-                    let (yl, fl, rl) = if sat_on {
-                        self.xfmr[0].process_sample(lp_l, g_step, h2_mode, core_l)
-                    } else {
-                        (lp_l, 0.0, 0.0)
-                    };
-                    let (yr, fr, rr) = if sat_on {
-                        self.xfmr[1].process_sample(lp_r, g_step, h2_mode, core_r)
-                    } else {
-                        (lp_r, 0.0, 0.0)
-                    };
-                    (yl, yr, lp_l, lp_r, hp_l, hp_r, raw_l, raw_r, fl.max(fr), rl.max(rr))
-                }
-                OversampleMode::X2 => {
-                    let (dl, hl, rl_raw) = self.oversampler[0].delay_triple(lp_l, hp_l, raw_l);
-                    let (dr, hr, rr_raw) = self.oversampler[1].delay_triple(lp_r, hp_r, raw_r);
-                    let (yl, fl, rl) = Self::process_channel_os::<2>(
-                        &mut self.oversampler[0],
-                        &mut self.xfmr[0],
-                        lp_l,
-                        sat_on,
-                        g_step,
-                        h2_mode,
-                        core_l,
-                        &self.tables.x2,
-                    );
-                    let (yr, fr, rr) = Self::process_channel_os::<2>(
-                        &mut self.oversampler[1],
-                        &mut self.xfmr[1],
-                        lp_r,
-                        sat_on,
-                        g_step,
-                        h2_mode,
-                        core_r,
-                        &self.tables.x2,
-                    );
-                    (yl, yr, dl, dr, hl, hr, rl_raw, rr_raw, fl.max(fr), rl.max(rr))
-                }
-                OversampleMode::X4 => {
-                    let (dl, hl, rl_raw) = self.oversampler[0].delay_triple(lp_l, hp_l, raw_l);
-                    let (dr, hr, rr_raw) = self.oversampler[1].delay_triple(lp_r, hp_r, raw_r);
-                    let (yl, fl, rl) = Self::process_channel_os::<4>(
-                        &mut self.oversampler[0],
-                        &mut self.xfmr[0],
-                        lp_l,
-                        sat_on,
-                        g_step,
-                        h2_mode,
-                        core_l,
-                        &self.tables.x4,
-                    );
-                    let (yr, fr, rr) = Self::process_channel_os::<4>(
-                        &mut self.oversampler[1],
-                        &mut self.xfmr[1],
-                        lp_r,
-                        sat_on,
-                        g_step,
-                        h2_mode,
-                        core_r,
-                        &self.tables.x4,
-                    );
-                    (yl, yr, dl, dr, hl, hr, rl_raw, rr_raw, fl.max(fr), rl.max(rr))
-                }
-            };
+        let (
+            sat_l,
+            sat_r,
+            dry_lp_l,
+            dry_lp_r,
+            high_l,
+            high_r,
+            al_raw_l,
+            al_raw_r,
+            al_in_gain,
+            flux_pk,
+            rail_pk,
+        ) = match oversample {
+            OversampleMode::Off => {
+                let (yl, fl, rl) = if sat_on {
+                    self.xfmr[0].process_sample(lp_l, g_step, h2_mode, core_l)
+                } else {
+                    (lp_l, 0.0, 0.0)
+                };
+                let (yr, fr, rr) = if sat_on {
+                    self.xfmr[1].process_sample(lp_r, g_step, h2_mode, core_r)
+                } else {
+                    (lp_r, 0.0, 0.0)
+                };
+                (yl, yr, lp_l, lp_r, hp_l, hp_r, raw_l, raw_r, in_gain, fl.max(fr), rl.max(rr))
+            }
+            OversampleMode::X2 => {
+                let (dl, hl, rl_raw, g_al) =
+                    self.oversampler[0].delay_quad(lp_l, hp_l, raw_l, in_gain);
+                let (dr, hr, rr_raw, _) =
+                    self.oversampler[1].delay_quad(lp_r, hp_r, raw_r, in_gain);
+                let (yl, fl, rl) = Self::process_channel_os::<2>(
+                    &mut self.oversampler[0],
+                    &mut self.xfmr[0],
+                    lp_l,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    core_l,
+                    &self.tables.x2,
+                );
+                let (yr, fr, rr) = Self::process_channel_os::<2>(
+                    &mut self.oversampler[1],
+                    &mut self.xfmr[1],
+                    lp_r,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    core_r,
+                    &self.tables.x2,
+                );
+                (yl, yr, dl, dr, hl, hr, rl_raw, rr_raw, g_al, fl.max(fr), rl.max(rr))
+            }
+            OversampleMode::X4 => {
+                let (dl, hl, rl_raw, g_al) =
+                    self.oversampler[0].delay_quad(lp_l, hp_l, raw_l, in_gain);
+                let (dr, hr, rr_raw, _) =
+                    self.oversampler[1].delay_quad(lp_r, hp_r, raw_r, in_gain);
+                let (yl, fl, rl) = Self::process_channel_os::<4>(
+                    &mut self.oversampler[0],
+                    &mut self.xfmr[0],
+                    lp_l,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    core_l,
+                    &self.tables.x4,
+                );
+                let (yr, fr, rr) = Self::process_channel_os::<4>(
+                    &mut self.oversampler[1],
+                    &mut self.xfmr[1],
+                    lp_r,
+                    sat_on,
+                    g_step,
+                    h2_mode,
+                    core_r,
+                    &self.tables.x4,
+                );
+                (yl, yr, dl, dr, hl, hr, rl_raw, rr_raw, g_al, fl.max(fr), rl.max(rr))
+            }
+        };
 
         // Bypass the LR4 crossover completely when both HPF & Saturation are off (and not in Listen),
         // eliminating all-pass peak-meter growth while preserving exact oversampler latency alignment.
         let full_bypass = !hpf_on && !sat_on && !listen;
         let (wet_l, wet_r) = if full_bypass {
-            (al_raw_l * in_gain, al_raw_r * in_gain)
+            (al_raw_l * al_in_gain, al_raw_r * al_in_gain)
         } else if listen {
             (sat_l, sat_r)
         } else {
             (sat_l + high_l, sat_r + high_r)
         };
 
-        // Hybrid Automatic Gain Compensation (instant -IN TRIM feedforward + slow gated RMS trim)
+        // Hybrid Automatic Gain Compensation (latency-aligned -IN TRIM feedforward + slow gated RMS trim)
         let (agc_dry_g, agc_wet_g) = self.agc.process(
             (al_raw_l, al_raw_r),
             (wet_l, wet_r),
-            in_gain,
+            al_in_gain,
             auto_gain,
             listen,
         );
@@ -895,7 +919,7 @@ impl WeighterDsp {
             (wet_l * agc_wet_g * out_gain, wet_r * agc_wet_g * out_gain)
         } else {
             let (dry_l, dry_r) = if full_bypass {
-                (al_raw_l * in_gain, al_raw_r * in_gain)
+                (al_raw_l * al_in_gain, al_raw_r * al_in_gain)
             } else {
                 (dry_lp_l + high_l, dry_lp_r + high_r)
             };
